@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: #07090c;
+  color: #c9d1dc;
+  font-family: ui-sans-serif, -apple-system, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 14px;
+}
+
+body {
+  background-image: radial-gradient(1200px 500px at 15% -10%, rgba(56, 189, 248, 0.06), transparent 60%),
+    radial-gradient(900px 400px at 100% 0%, rgba(167, 139, 250, 0.04), transparent 60%);
+  background-attachment: fixed;
+}
+
+.num {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+.panel {
+  background: linear-gradient(180deg, #0f131a 0%, #0c1016 100%);
+  border: 1px solid #1a212b;
+  border-radius: 10px;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.02) inset;
+}
+
+.tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.tbl th {
+  text-align: left;
+  font-weight: 500;
+  color: #6b7482;
+  font-size: 11px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #1a212b;
+  white-space: nowrap;
+}
+.tbl td {
+  padding: 7px 10px;
+  border-bottom: 1px solid #121821;
+  vertical-align: top;
+  color: #aab3bf;
+}
+.tbl tbody tr:hover td {
+  background: rgba(56, 189, 248, 0.03);
+}
+
+.scroll-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: #232b37;
+  border-radius: 3px;
+}
+
+details > summary::-webkit-details-marker {
+  display: none;
+}
+
+input[type="checkbox"] {
+  accent-color: #38bdf8;
+}

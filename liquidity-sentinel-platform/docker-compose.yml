@@ -1,0 +1,18 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app_db
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  app:
+    build: .
+    depends_on: [db]
+    ports: ["3000:3000"]
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/app_db
+      CRON_SECRET: ${CRON_SECRET:-change-me}
+      COINGECKO_API_KEY: ${COINGECKO_API_KEY:-}
+volumes:
+  pgdata:
