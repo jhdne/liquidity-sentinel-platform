@@ -343,7 +343,7 @@ export function buildCryptoLayers(raw: Raw) {
       (0.30 * rEx(d.excess7d) +
         0.18 * rAc(d.accel) +
         0.17 * rFl(d._logFlow) +
-        0.15 * rFee(d.feeYield !== null ? Math.min(d.feeYield, 100) : null) +
+        0.15 * rFee(d.feeYield != null ? Math.min(d.feeYield, 100) : null) +
         0.10 * rVo(d.volTvl) +
         0.10 * rYi(d.apy !== null ? Math.min(d.apy, 60) : null));
     const unlock = d.unlockLocked !== null ? clamp(d.unlockLocked / 60, 0, 1) : 0.4;
