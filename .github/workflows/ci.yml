@@ -13,12 +13,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Locate package.json
+        id: locate
+        run: |
+          if [ -f "package.json" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "liquidity-sentinel-platform/package.json" ]; then
+            echo "dir=liquidity-sentinel-platform" >> "$GITHUB_OUTPUT"
+          else
+            PKG_DIR=$(dirname "$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' | head -n 1)")
+            echo "dir=${PKG_DIR}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Install dependencies
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
           if [ -f package-lock.json ]; then
             npm ci
@@ -27,9 +40,11 @@ jobs:
           fi
 
       - name: Typecheck
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npm run typecheck
 
       - name: Production build
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: npm run build
         env:
           DATABASE_URL: "postgresql://ci:ci@localhost:5432/ci"
