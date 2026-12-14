@@ -331,7 +331,7 @@ export function buildCryptoLayers(raw: Raw) {
   const rEx = pctRankFn(drafts.map((d) => d.excess7d));
   const rAc = pctRankFn(drafts.map((d) => d.accel));
   const rFl = pctRankFn(drafts.map((d) => d._logFlow));
-  const rFee = pctRankFn(drafts.map((d) => (d.feeYield !== null ? Math.min(d.feeYield, 100) : null)));
+  const rFee = pctRankFn(drafts.map((d) => (d.feeYield != null ? Math.min(d.feeYield, 100) : null)));
   const rYi = pctRankFn(drafts.map((d) => (d.apy !== null ? Math.min(d.apy, 60) : null)));
   const rVo = pctRankFn(drafts.map((d) => d.volTvl));
   const rPump = pctRankFn(drafts.map((d) => d.price7d));
