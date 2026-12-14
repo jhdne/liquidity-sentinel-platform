@@ -32,11 +32,31 @@ export function EChart({ option, height = 300 }: { option: EChartsOption; height
     let ro: ResizeObserver | undefined;
     (async () => {
       const echarts = await import("echarts/core");
-      const { LineChart, BarChart } = await import("echarts/charts");
-      const { GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, MarkPointComponent, MarkLineComponent, MarkAreaComponent } =
-        await import("echarts/components");
+      const { LineChart, BarChart, ScatterChart, EffectScatterChart } = await import("echarts/charts");
+      const {
+        GridComponent,
+        TooltipComponent,
+        LegendComponent,
+        DataZoomComponent,
+        MarkPointComponent,
+        MarkLineComponent,
+        MarkAreaComponent,
+      } = await import("echarts/components");
       const { CanvasRenderer } = await import("echarts/renderers");
-      echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, MarkPointComponent, MarkLineComponent, MarkAreaComponent, CanvasRenderer]);
+      echarts.use([
+        LineChart,
+        BarChart,
+        ScatterChart,
+        EffectScatterChart,
+        GridComponent,
+        TooltipComponent,
+        LegendComponent,
+        DataZoomComponent,
+        MarkPointComponent,
+        MarkLineComponent,
+        MarkAreaComponent,
+        CanvasRenderer,
+      ]);
       if (disposed || !ref.current) return;
       chart.current = echarts.init(ref.current);
       chart.current.setOption(optRef.current);

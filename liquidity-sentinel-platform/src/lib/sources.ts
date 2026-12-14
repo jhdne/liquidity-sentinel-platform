@@ -1,14 +1,17 @@
 /**
  * Raw data fetchers for public, key-less endpoints.
- * FRED (CSV), Yahoo Finance, DefiLlama, CoinGecko, OKX, Hyperliquid, Binance/Bybit (optional),
- * Kraken, Coinbase, Cboe, US Treasury FiscalData, NY Fed, central-bank RSS feeds.
+ * FRED (CSV), Yahoo Finance, DefiLlama (TVL / Stablecoins / Yields / Fees / Perps),
+ * CoinGecko, OKX, Hyperliquid, Binance/Bybit (optional), Kraken, Coinbase, Cboe,
+ * US Treasury FiscalData, NY Fed, central-bank RSS feeds.
+ *
+ * Timeouts are tuned for Vercel Serverless (60s total budget).
  */
 
 export type Pt = [number, number]; // [epoch ms (UTC day), value]
 
-const UA = "Mozilla/5.0 (compatible; LiquiditySentinel/1.0; +https://github.com)";
+const UA = "Mozilla/5.0 (compatible; LiquiditySentinel/3.0; +https://github.com)";
 
-async function fetchWithTimeout(url: string, init: RequestInit = {}, ms = 25000) {
+async function fetchWithTimeout(url: string, init: RequestInit = {}, ms = 12000) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
   try {
@@ -25,14 +28,14 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, ms = 25000)
   }
 }
 
-export async function getJson<T>(url: string, init: RequestInit = {}, ms = 25000): Promise<T> {
+export async function getJson<T>(url: string, init: RequestInit = {}, ms = 12000): Promise<T> {
   if (url.includes("api.coingecko.com") && process.env.COINGECKO_API_KEY) {
     init = { ...init, headers: { ...(init.headers ?? {}), "x-cg-demo-api-key": process.env.COINGECKO_API_KEY } };
   }
   const res = await fetchWithTimeout(url, init, ms);
   return (await res.json()) as T;
 }
-export async function getText(url: string, init: RequestInit = {}, ms = 25000): Promise<string> {
+export async function getText(url: string, init: RequestInit = {}, ms = 12000): Promise<string> {
   const res = await fetchWithTimeout(url, init, ms);
   return await res.text();
 }
@@ -44,6 +47,8 @@ const dayStart = (ms: number) => Math.floor(ms / DAY) * DAY;
 export async function fred(id: string, cosd = "2013-06-01"): Promise<Pt[]> {
   const csv = await getText(
     `https://fred.stlouisfed.org/graph/fredgraph.csv?id=${id}&cosd=${cosd}`,
+    {},
+    14000,
   );
   const out: Pt[] = [];
   const lines = csv.trim().split(/\r?\n/);
@@ -75,6 +80,8 @@ export async function yahoo(sym: string, range = "5y"): Promise<YahooSeries> {
     };
   }>(
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=${range}&interval=1d`,
+    {},
+    12000,
   );
   const r = j.chart.result?.[0];
   if (!r?.timestamp) throw new Error(`Yahoo ${sym}: no data`);
@@ -114,7 +121,7 @@ export interface LlamaProtocol {
   audits?: string | null;
 }
 export async function llamaProtocols(): Promise<LlamaProtocol[]> {
-  const raw = await getJson<LlamaProtocol[]>("https://api.llama.fi/protocols", {}, 60000);
+  const raw = await getJson<LlamaProtocol[]>("https://api.llama.fi/protocols", {}, 18000);
   return raw
     .filter((p) => typeof p.tvl === "number")
     .map((p) => ({
@@ -147,7 +154,7 @@ export interface LlamaPoolAgg {
 export async function llamaYieldsByProject(): Promise<Record<string, LlamaPoolAgg>> {
   const j = await getJson<{
     data: { project: string; tvlUsd: number; apy: number | null; apyReward: number | null }[];
-  }>("https://yields.llama.fi/pools", {}, 90000);
+  }>("https://yields.llama.fi/pools", {}, 20000);
   const agg: Record<string, LlamaPoolAgg & { _w: number; _r: number }> = {};
   for (const p of j.data) {
     if (!p.tvlUsd || p.tvlUsd < 250_000) continue;
@@ -173,11 +180,88 @@ export async function llamaYieldsByProject(): Promise<Record<string, LlamaPoolAg
   return out;
 }
 
+export interface LlamaFeeItem {
+  slug: string;
+  name: string;
+  category: string;
+  total24h: number | null;
+  total7d: number | null;
+  change_7dover7d: number | null;
+}
+export async function llamaFeesOverview(): Promise<{
+  total24h: number | null;
+  total7d: number | null;
+  change_7d: number | null;
+  bySlug: Record<string, LlamaFeeItem>;
+}> {
+  const j = await getJson<{
+    total24h?: number;
+    total7d?: number;
+    change_7dover7d?: number;
+    protocols?: {
+      slug?: string;
+      name?: string;
+      category?: string;
+      total24h?: number | null;
+      total7d?: number | null;
+      change_7dover7d?: number | null;
+    }[];
+  }>(
+    "https://api.llama.fi/overview/fees?excludeTotalDataChart=true&excludeTotalDataChartBreakdown=true",
+    {},
+    16000,
+  );
+  const bySlug: Record<string, LlamaFeeItem> = {};
+  for (const p of j.protocols ?? []) {
+    if (!p.slug) continue;
+    if ((p.total24h ?? 0) <= 0 && (p.total7d ?? 0) <= 0) continue;
+    bySlug[p.slug] = {
+      slug: p.slug,
+      name: p.name ?? p.slug,
+      category: p.category ?? "",
+      total24h: typeof p.total24h === "number" && Number.isFinite(p.total24h) ? p.total24h : null,
+      total7d: typeof p.total7d === "number" && Number.isFinite(p.total7d) ? p.total7d : null,
+      change_7dover7d:
+        typeof p.change_7dover7d === "number" && Number.isFinite(p.change_7dover7d) ? p.change_7dover7d : null,
+    };
+  }
+  return {
+    total24h: typeof j.total24h === "number" ? j.total24h : null,
+    total7d: typeof j.total7d === "number" ? j.total7d : null,
+    change_7d: typeof j.change_7dover7d === "number" ? j.change_7dover7d : null,
+    bySlug,
+  };
+}
+
+export async function llamaPerpsOverview(): Promise<{
+  total24h: number | null;
+  total7d: number | null;
+  change_1d: number | null;
+  change_7d: number | null;
+}> {
+  const j = await getJson<{
+    total24h?: number;
+    total7d?: number;
+    change_1d?: number;
+    change_7d?: number;
+  }>(
+    "https://api.llama.fi/overview/derivatives?excludeTotalDataChart=true&excludeTotalDataChartBreakdown=true",
+    {},
+    15000,
+  );
+  return {
+    total24h: typeof j.total24h === "number" ? j.total24h : null,
+    total7d: typeof j.total7d === "number" ? j.total7d : null,
+    change_1d: typeof j.change_1d === "number" ? j.change_1d : null,
+    change_7d: typeof j.change_7d === "number" ? j.change_7d : null,
+  };
+}
+
 export async function llamaStablecoinTotal(): Promise<Pt[]> {
   const j = await getJson<{ date: string; totalCirculatingUSD: { peggedUSD: number } }[]>(
     "https://stablecoins.llama.fi/stablecoincharts/all",
     {},
-    40000,
+    15000,
   );
   return j
     .map((x) => [Number(x.date) * 1000, x.totalCirculatingUSD?.peggedUSD] as Pt)
@@ -200,7 +284,7 @@ export async function llamaStablecoinList(): Promise<StableRow[]> {
       circulatingPrevWeek: { peggedUSD?: number };
       circulatingPrevMonth: { peggedUSD?: number };
     }[];
-  }>("https://stablecoins.llama.fi/stablecoins?includePrices=false", {}, 40000);
+  }>("https://stablecoins.llama.fi/stablecoins?includePrices=false", {}, 15000);
   return j.peggedAssets
     .filter((p) => p.pegType === "peggedUSD" && (p.circulating.peggedUSD ?? 0) > 5e8)
     .map((p) => ({
@@ -217,7 +301,7 @@ export async function llamaChainTvl(chain?: string): Promise<Pt[]> {
   const url = chain
     ? `https://api.llama.fi/v2/historicalChainTvl/${encodeURIComponent(chain)}`
     : "https://api.llama.fi/v2/historicalChainTvl";
-  const j = await getJson<{ date: number; tvl: number }[]>(url, {}, 40000);
+  const j = await getJson<{ date: number; tvl: number }[]>(url, {}, 15000);
   return j.filter((x) => x.tvl > 0).map((x) => [x.date * 1000, x.tvl] as Pt);
 }
 export async function llamaDexOverview(chain?: string) {
@@ -227,7 +311,7 @@ export async function llamaDexOverview(chain?: string) {
     total7d?: number;
     change_1d?: number;
     change_7d?: number;
-  }>(url, {}, 40000);
+  }>(url, {}, 15000);
   return {
     total24h: j.total24h ?? null,
     total7d: j.total7d ?? null,
@@ -255,14 +339,20 @@ const CG_QS = "vs_currency=usd&order=market_cap_desc&price_change_percentage=24h
 export const cgMarketsByIds = (ids: string[]) =>
   getJson<CgMarket[]>(
     `https://api.coingecko.com/api/v3/coins/markets?${CG_QS}&per_page=250&ids=${ids.join(",")}`,
+    {},
+    12000,
   );
 export const cgMarketsBySymbols = (symbols: string[]) =>
   getJson<CgMarket[]>(
     `https://api.coingecko.com/api/v3/coins/markets?${CG_QS}&per_page=250&symbols=${symbols.join(",")}`,
+    {},
+    12000,
   );
 export const cgMarketsByCategory = (cat: string, n = 15) =>
   getJson<CgMarket[]>(
     `https://api.coingecko.com/api/v3/coins/markets?${CG_QS}&per_page=${n}&category=${cat}`,
+    {},
+    12000,
   );
 export interface CgCategory {
   id: string;
@@ -272,7 +362,7 @@ export interface CgCategory {
   volume_24h: number | null;
 }
 export const cgCategories = () =>
-  getJson<CgCategory[]>("https://api.coingecko.com/api/v3/coins/categories");
+  getJson<CgCategory[]>("https://api.coingecko.com/api/v3/coins/categories", {}, 12000);
 export const cgGlobal = () =>
   getJson<{
     data: {
@@ -281,30 +371,38 @@ export const cgGlobal = () =>
       market_cap_percentage: { btc: number; eth: number };
       market_cap_change_percentage_24h_usd: number;
     };
-  }>("https://api.coingecko.com/api/v3/global");
+  }>("https://api.coingecko.com/api/v3/global", {}, 12000);
 
 /* ---------------------- Derivatives / order books ---------------------- */
 export async function okxFunding(inst: string): Promise<number> {
   const j = await getJson<{ data: { fundingRate: string }[] }>(
     `https://www.okx.com/api/v5/public/funding-rate?instId=${inst}`,
+    {},
+    10000,
   );
   return Number(j.data[0].fundingRate); // per 8h
 }
 export async function okxFundingHistory(inst: string, limit = 100): Promise<Pt[]> {
   const j = await getJson<{ data: { fundingTime: string; realizedRate: string }[] }>(
     `https://www.okx.com/api/v5/public/funding-rate-history?instId=${inst}&limit=${limit}`,
+    {},
+    10000,
   );
   return j.data.map((x) => [Number(x.fundingTime), Number(x.realizedRate)] as Pt).reverse();
 }
 export async function okxOpenInterestUsd(inst: string): Promise<number> {
   const j = await getJson<{ data: { oiUsd: string }[] }>(
     `https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=${inst}`,
+    {},
+    10000,
   );
   return Number(j.data[0].oiUsd);
 }
 export async function okxOiHistory(ccy: string): Promise<Pt[]> {
   const j = await getJson<{ data: string[][] }>(
     `https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume?ccy=${ccy}&period=1D`,
+    {},
+    10000,
   );
   return j.data.map((x) => [dayStart(Number(x[0])), Number(x[1])] as Pt).reverse();
 }
@@ -334,6 +432,8 @@ function depthFrom(bids: [number, number][], asks: [number, number][]): Depth {
 export async function krakenDepth(pair = "XBTUSD"): Promise<Depth> {
   const j = await getJson<{ result: Record<string, { bids: string[][]; asks: string[][] }> }>(
     `https://api.kraken.com/0/public/Depth?pair=${pair}&count=500`,
+    {},
+    10000,
   );
   const b = Object.values(j.result)[0];
   return depthFrom(
@@ -344,9 +444,13 @@ export async function krakenDepth(pair = "XBTUSD"): Promise<Depth> {
 export async function okxDepth(inst = "BTC-USDT"): Promise<Depth> {
   const j = await getJson<{ data: { bids: string[][]; asks: string[][] }[] }>(
     `https://www.okx.com/api/v5/market/books-full?instId=${inst}&sz=1000`,
+    {},
+    10000,
   ).catch(() =>
     getJson<{ data: { bids: string[][]; asks: string[][] }[] }>(
       `https://www.okx.com/api/v5/market/books?instId=${inst}&sz=400`,
+      {},
+      10000,
     ),
   );
   const b = j.data[0];
@@ -356,12 +460,14 @@ export async function okxDepth(inst = "BTC-USDT"): Promise<Depth> {
   );
 }
 export async function coinbaseSpot(): Promise<number> {
-  const j = await getJson<{ data: { amount: string } }>("https://api.coinbase.com/v2/prices/BTC-USD/spot");
+  const j = await getJson<{ data: { amount: string } }>("https://api.coinbase.com/v2/prices/BTC-USD/spot", {}, 8000);
   return Number(j.data.amount);
 }
 export async function krakenSpot(): Promise<number> {
   const j = await getJson<{ result: Record<string, { c: string[] }> }>(
     "https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+    {},
+    8000,
   );
   return Number(Object.values(j.result)[0].c[0]);
 }
@@ -369,7 +475,7 @@ export async function binanceFunding(symbol = "BTCUSDT"): Promise<number> {
   const j = await getJson<{ lastFundingRate: string }>(
     `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol}`,
     {},
-    10000,
+    6000,
   );
   return Number(j.lastFundingRate);
 }
@@ -377,7 +483,7 @@ export async function bybitFunding(symbol = "BTCUSDT"): Promise<number> {
   const j = await getJson<{ result: { list: { fundingRate: string }[] } }>(
     `https://api.bybit.com/v5/market/tickers?category=linear&symbol=${symbol}`,
     {},
-    10000,
+    6000,
   );
   return Number(j.result.list[0].fundingRate);
 }
@@ -397,7 +503,7 @@ export async function hyperliquidAssets(): Promise<HlAsset[]> {
   >(
     "https://api.hyperliquid.xyz/info",
     { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "metaAndAssetCtxs" }) },
-    20000,
+    12000,
   );
   return j[0].universe
     .map((u, i) => {
@@ -422,7 +528,7 @@ export async function cboeRatios(dateIso: string): Promise<{ total: number; equi
     const j = await getJson<{ ratios: { name: string; value: string }[] }>(
       `https://cdn.cboe.com/data/us/options/market_statistics/daily/${dateIso}_daily_options`,
       {},
-      12000,
+      8000,
     );
     const f = (n: string) => Number(j.ratios.find((r) => r.name === n)?.value);
     const total = f("TOTAL PUT/CALL RATIO");
@@ -449,6 +555,8 @@ export async function treasuryAuctions(): Promise<Auction[]> {
     data: Record<string, string>[];
   }>(
     "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query?sort=-auction_date&page%5Bsize%5D=400&fields=auction_date,security_type,security_term,bid_to_cover_ratio,indirect_bidder_accepted,total_accepted,high_yield",
+    {},
+    12000,
   );
   const num = (s: string | undefined) => {
     const n = Number(s);
@@ -475,7 +583,7 @@ export async function nyfedPrimaryDealerTreasuries(): Promise<Pt[]> {
   const j = await getJson<{ pd: { timeseries: { asofdate: string; value: string }[] } }>(
     "https://markets.newyorkfed.org/api/pd/get/PDPOSGST-TOT.json",
     {},
-    30000,
+    15000,
   );
   return j.pd.timeseries
     .filter((x) => x.value && x.value !== "*" && Number.isFinite(Number(x.value)))
@@ -500,7 +608,7 @@ function unwrap(s: string) {
     .trim();
 }
 export async function rssFeed(bank: string, url: string, limit = 12): Promise<NewsItem[]> {
-  const xml = await getText(url, {}, 20000);
+  const xml = await getText(url, {}, 10000);
   const items = xml.match(/<item[\s>][\s\S]*?<\/item>/g) ?? [];
   const out: NewsItem[] = [];
   for (const it of items.slice(0, limit)) {

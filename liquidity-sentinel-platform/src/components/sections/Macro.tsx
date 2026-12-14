@@ -10,10 +10,57 @@ export default function Macro({ d }: { d: Dashboard }) {
   const marks = useMemo(() => d.signals.map((x) => ({ ts: x.ts, label: x.label, color: x.type === "drain" ? C.red : C.green })), [d.signals]);
   return (
     <div className="space-y-5">
-      <SectionTitle hint="宏观层 · 美联储与货币市场">宏观流动性读数</SectionTitle>
+      <SectionTitle hint="宏观层 · 美联储、G3 全球央行、抵押品乘数与套息阀门">宏观流动性读数</SectionTitle>
       <MetricGrid items={d.metrics.macro} />
 
       <div className="grid gap-4 lg:grid-cols-2">
+        {(s.g3Usd?.length ?? 0) > 10 && (
+          <ChartCard
+            title="G3 全球央行美元流动性（$T）vs BTC / S&P 500"
+            subtitle="Fed + ECB(美元计价) + BOJ(美元计价) 合成全球水龙头（借鉴 CrossBorder GLI）"
+            how="左轴为三大央行按实时汇率折算后的美元总资产（万亿美元），右轴为 S&P 500（可点击图例切换 BTC）。观察全球央行合力与风险资产的领先/背离关系。"
+            impact="全球风险资产定价取决于全球美元总供给，而非单一美联储。当欧日央行缩表或汇率大跌时，即使美联储不动，全球美元流动性也在收缩。"
+            defaultRange={1095}
+          >
+            {(from) => (
+              <EChart
+                height={330}
+                option={timeOption(
+                  [
+                    { name: "G3 全球央行($T)", data: s.g3Usd, color: C.green, width: 1.8 },
+                    { name: "S&P 500", data: s.spx, color: C.cyan, axis: 1 },
+                    { name: "BTC", data: s.btc, color: C.violet, axis: 1, hidden: true },
+                  ],
+                  { from, axisNames: ["$T", "价格"] },
+                )}
+              />
+            )}
+          </ChartCard>
+        )}
+
+        {(s.move?.length ?? 0) > 10 && (
+          <ChartCard
+            title="抵押品乘数（MOVE 债市波动率）vs 日元套息（USD/JPY）"
+            subtitle="MOVE（左轴，越低越宽松）· USD/JPY（右轴，急跌=套息平仓冲击）"
+            how="MOVE 衡量美债波动率：美债是全球金融体系最核心的回购抵押品，MOVE 跌破 90 释放杠杆乘数，突破 115–130 触发全球去杠杆。USD/JPY 短期急跌代表日元套息平仓。"
+            impact="MOVE 飙升 + USD/JPY 急跌同时出现是全球流动性最危险的“双杀共振”，往往在 1–3 天内直接传导至科技股与加密市场。"
+            defaultRange={730}
+          >
+            {(from) => (
+              <EChart
+                height={330}
+                option={timeOption(
+                  [
+                    { name: "MOVE 债市波动率", data: s.move, color: C.red, width: 1.6 },
+                    { name: "USD/JPY", data: s.usdjpy ?? [], color: C.amber, axis: 1, width: 1.5 },
+                  ],
+                  { from, axisNames: ["MOVE", "JPY"] },
+                )}
+              />
+            )}
+          </ChartCard>
+        )}
+
         <ChartCard
           title="美元净流动性 vs S&P 500 / BTC"
           subtitle="净流动性 = WALCL − TGA − ON RRP（$B，左轴）；价格右轴。图例点击叠加 BTC。"
@@ -96,7 +143,7 @@ export default function Macro({ d }: { d: Dashboard }) {
         <ChartCard
           title="三大央行资产负债表（2020-01 = 100）"
           subtitle="Fed (WALCL) · ECB (ECBASSETSW) · BOJ (JPNASSETS)"
-          how="比较主要央行的扩表/缩表节奏：全球流动性不是单一央行决定。BOJ 月度数据有滞后。"
+          how="比较主要央行的本币口径扩表/缩表节奏：全球流动性不是单一央行决定。BOJ 月度数据有滞后。"
           impact="Fed 与 ECB 同步缩表会加剧全球美元与欧元流动性收紧；BOJ 政策调整会通过套息交易回撤影响全球风险资产。"
           defaultRange={1825}
         >

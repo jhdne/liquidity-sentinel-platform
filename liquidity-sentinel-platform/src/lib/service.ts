@@ -61,7 +61,7 @@ export const STALE_MS = 30 * 60 * 1000;
 /** Returns the stored dashboard; computes it on first run; refreshes in background when stale. */
 export async function getDashboard(): Promise<{ data: Dashboard | null; error?: string }> {
   const cur = await getDataset<Dashboard>("dashboard");
-  if (!cur || cur.data.version !== 2) {
+  if (!cur || cur.data.version !== 3) {
     try {
       return { data: await refreshDashboard() };
     } catch (e) {

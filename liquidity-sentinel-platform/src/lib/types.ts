@@ -1,8 +1,8 @@
 import type { Pt } from "./sources";
-import type { ForecastOut, FactorOut, MarketForecast } from "./model";
+import type { ForecastOut, FactorOut, MarketForecast, FastPulseOut, RegimePoint } from "./model";
 import type { AlertRow } from "./store";
 
-export type { Pt, ForecastOut, FactorOut, MarketForecast, AlertRow };
+export type { Pt, ForecastOut, FactorOut, MarketForecast, FastPulseOut, RegimePoint, AlertRow };
 
 export type Tone = "pos" | "neg" | "neu";
 
@@ -73,6 +73,9 @@ export interface SectorRow {
   ch7d: number | null;
   ch30d: number | null;
   flow7d: number | null; // USD
+  fees24h?: number | null;
+  fees7d?: number | null;
+  feesCh7d?: number | null;
   mcap: number | null;
   mcapCh24h: number | null;
   volume24h: number | null;
@@ -108,6 +111,11 @@ export interface ProjectRow {
   price24h: number | null;
   volTvl: number | null; // 24h trading volume / TVL
   mcapTvl: number | null;
+  fees24h?: number | null;
+  fees7d?: number | null;
+  feesCh7d?: number | null;
+  feeYield?: number | null; // annualized fees / TVL (%)
+  realFlowConfirmed?: boolean; // TVL inflow + positive fees growth
   apy: number | null;
   maxApy: number | null;
   rewardShare: number | null;
@@ -130,9 +138,11 @@ export interface FundingRow {
 }
 
 export interface Dashboard {
-  version: 2;
+  version: 3;
   generatedAt: string;
   forecast: ForecastOut;
+  fastPulse?: FastPulseOut;
+  regimeTrail?: RegimePoint[];
   marketForecasts?: MarketForecast[];
   alerts: AlertRow[];
   series: Record<string, Pt[]>;
@@ -160,6 +170,8 @@ export interface Dashboard {
     depth: { okxBid05: number | null; okxAsk05: number | null; krakenBid05: number | null; krakenAsk05: number | null; covered: boolean } | null;
     cex: { total: number; flow1d: number; flow7d: number; top: { name: string; tvl: number; ch7d: number | null }[] } | null;
     global: { mcap: number; vol: number; btcDom: number; ch24h: number } | null;
+    perps?: { total24h: number | null; total7d: number | null; change1d: number | null; change7d: number | null } | null;
+    fees?: { total24h: number | null; total7d: number | null; change7d: number | null } | null;
   };
   auctions: { date: string; type: string; term: string; btc: number; indirectPct: number | null; highYield: number | null }[];
   validation: Validation[];

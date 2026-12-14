@@ -1,6 +1,6 @@
 import type { Raw } from "./ingest";
 import { buildCryptoLayers } from "./crypto-layers";
-import { runMarketModels, runModel } from "./model";
+import { runFastPulse, runMarketModels, runModel } from "./model";
 import type { AlertInput } from "./store";
 import type { Pt } from "./sources";
 import {
@@ -100,7 +100,6 @@ function policyEvents(): PolicyEvent[] {
   add("ECB", "ECB 货币政策决议", ECB);
   add("BOJ", "BOJ 金融政策会议", BOJ);
   add("BoE", "BoE MPC 决议", BOE);
-  // PBOC LPR: 20th of each month (next business day if weekend)
   for (let m = 0; m < 4; m++) {
     const base = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() + m, 20, 12));
     while (base.getUTCDay() === 0 || base.getUTCDay() === 6) base.setUTCDate(base.getUTCDate() + 1);
@@ -147,13 +146,6 @@ export async function compute(raw: Raw): Promise<Computed> {
   };
   const yc = (sym: string, dev?: number) => clean(Y[sym]?.close, dev);
 
-  const m2yoy = yoy(F.M2SL);
-  const forecast = runModel({
-    walcl: F.WALCL, tga: F.WTREGEN, rrp: F.RRPONTSYD, reserves: F.WRESBAL, hy: F.BAMLH0A0HYM2,
-    nfci: F.NFCI, dxy: F.DTWEXBGS, vix: F.VIXCLS, sofr: F.SOFR, dff: F.DFF, m2yoy,
-  });
-  const netliq = forecast.netliq;
-
   const spx = yc("^GSPC");
   const btc = yc("BTC-USD", 0.6);
   const eth = yc("ETH-USD", 0.6);
@@ -165,6 +157,47 @@ export async function compute(raw: Raw): Promise<Computed> {
   const iwm = yc("IWM");
   const tlt = yc("TLT");
   const vix3m = yc("^VIX3M", 0.6);
+  const move = yc("^MOVE", 0.5);
+  const usdjpy = yc("JPY=X", 0.25);
+  const eurusd = yc("EURUSD=X", 0.25);
+  const usdcny = yc("CNY=X", 0.25);
+
+  // Build G3 Global Central Bank USD Liquidity ($T) = Fed ($T) + ECB(€M * EURUSD / 1e6) + BOJ(¥100M / USDJPY / 1e4)
+  const g3Usd: Pt[] = [];
+  if (F.WALCL && F.ECBASSETSW && F.JPNASSETS && eurusd.length && usdjpy.length) {
+    const startG3 = Math.max(eurusd[0][0], usdjpy[0][0], Date.parse("2020-01-01"));
+    for (const [t, w] of F.WALCL) {
+      if (t < startG3) continue;
+      const ecb = asOf(F.ECBASSETSW, t);
+      const boj = asOf(F.JPNASSETS, t);
+      const eu = asOf(eurusd, t);
+      const jp = asOf(usdjpy, t);
+      if (ecb && boj && eu && jp && jp > 0) {
+        const totalTrillions = w / 1e6 + (ecb * eu) / 1e6 + boj / (jp * 1e4);
+        if (Number.isFinite(totalTrillions) && totalTrillions > 5) {
+          g3Usd.push([t, Math.round(totalTrillions * 100) / 100]);
+        }
+      }
+    }
+  }
+
+  const m2yoy = yoy(F.M2SL);
+  const forecast = runModel({
+    walcl: F.WALCL,
+    tga: F.WTREGEN,
+    rrp: F.RRPONTSYD,
+    reserves: F.WRESBAL,
+    hy: F.BAMLH0A0HYM2,
+    nfci: F.NFCI,
+    dxy: F.DTWEXBGS,
+    vix: F.VIXCLS,
+    sofr: F.SOFR,
+    dff: F.DFF,
+    m2yoy,
+    move,
+    g3: g3Usd,
+  });
+  const netliq = forecast.netliq;
 
   const rspSpy = combine(rsp, spy, (a, b) => (a / b) * 100);
   const iwmSpy = combine(iwm, spy, (a, b) => (a / b) * 100);
@@ -177,7 +210,6 @@ export async function compute(raw: Raw): Promise<Computed> {
   const pcrEq: Pt[] = raw.cboe.map((c) => [Date.parse(c.date + "T00:00:00Z"), c.equity] as Pt);
   const pcrTot: Pt[] = raw.cboe.map((c) => [Date.parse(c.date + "T00:00:00Z"), c.total] as Pt);
 
-  // central bank balance sheets (index = 100 @ 2020-01-01)
   const rebase = (s: Pt[] | undefined): Pt[] => {
     if (!s) return [];
     const b = asOf(s, Date.parse("2020-01-01"));
@@ -188,6 +220,20 @@ export async function compute(raw: Raw): Promise<Computed> {
   const crypto = buildCryptoLayers(raw);
   const totalTvl = (raw.chainTvl["Total"] ?? []).map((p) => [p[0], p[1] / 1e9] as Pt);
   const l2tvl = crypto.l2Series.map((p) => [p[0], p[1] / 1e9] as Pt);
+
+  const okxBtcAnn = raw.okxFunding["BTC"] !== undefined ? raw.okxFunding["BTC"] * 3 * 365 * 100 : null;
+
+  const fastPulse = runFastPulse({
+    macroIndex: forecast.index,
+    move,
+    vixRatio,
+    hy: F.BAMLH0A0HYM2,
+    sofrSpread,
+    usdjpy,
+    dxy: F.DTWEXBGS,
+    stableTotal,
+    btcFundingAnn: okxBtcAnn,
+  });
 
   const marketForecasts = runMarketModels({
     macroScoreHistory: forecast.scoreHistory,
@@ -213,6 +259,11 @@ export async function compute(raw: Raw): Promise<Computed> {
   const series: Record<string, Pt[]> = {
     netliq: round(netliq, 1),
     scoreIdx: forecast.scoreHistory,
+    g3Usd: compact(g3Usd, t2020, 600, 2),
+    move: compact(move, t2020, 1200, 1),
+    usdjpy: compact(usdjpy, t2020, 1200, 2),
+    usdcny: compact(usdcny, t2020, 1200, 3),
+    t10yie: compact(F.T10YIE ?? [], t2020, 1000, 2),
     walcl: compact(map(F.WALCL, (v) => v / 1000), t2015, 900, 0),
     tga: compact(map(F.WTREGEN, (v) => v / 1000), t2015, 900, 0),
     rrp: compact(F.RRPONTSYD, t2015, 900, 1),
@@ -299,14 +350,32 @@ export async function compute(raw: Raw): Promise<Computed> {
     mk({
       id: "netliq", name: "美元净流动性", s: series.netliq, fmt: netB, win: 28, winLabel: "4周", good: "up",
       source: "FRED: WALCL − WTREGEN − RRPONTSYD（自算）",
-      how: "净流动性 = Fed 总资产 − 财政部TGA − 隔夜逆回购。观察4周变化方向，并与风险资产（S&P/BTC）叠加比较，背离时关注回归。",
-      impact: "上升=体系内可流向风险资产的美元增多，历史上对 BTC、纳指有数周级领先；下降（尤其TGA回补）常伴随风险资产承压。",
+      how: "净流动性 = Fed 总资产 − 财政部TGA − 隔夜逆回购。观察4周变化方向，并与风险资产（S&P/BTC）叠加比较。",
+      impact: "上升=体系内可流向风险资产的美元增多，历史上对 BTC、纳指有数周级领先；下降常伴随风险资产承压。",
+    }),
+    mk({
+      id: "g3Usd", name: "G3 全球央行美元流动性", s: series.g3Usd, fmt: (v) => `$${v.toFixed(2)}T`, win: 28, winLabel: "4周", good: "up",
+      source: "Fed + ECB(USD) + BOJ(USD)（自算）",
+      how: "将 Fed、ECB、BOJ 资产负债表按实时汇率统一折算为美元加总（借鉴 CrossBorder GLI），避免单看美联储盲区。",
+      impact: "全球央行合力扩张才是全球风险资产（黄金/美股/BTC）的真正总水龙头；汇率贬值也会压缩美元计价全球流动性。",
+    }),
+    mk({
+      id: "move", name: "MOVE 美债波动率（抵押品乘数）", s: series.move, fmt: (v) => v.toFixed(1), win: 5, winLabel: "5日", good: "down",
+      source: "Yahoo Finance: ^MOVE",
+      how: "全球流动性最核心的“抵押品乘数”阀门：低于 90 为低波动宽松期；> 110 警戒；> 130 触发全球去杠杆。",
+      impact: "美债是全球回购市场的底层抵押品。MOVE 上行迫使做市商提高质押折扣率(haircut)，直接收缩全市场信用乘数。",
+    }),
+    mk({
+      id: "usdjpy", name: "USD/JPY 日元套息阀门", s: series.usdjpy, fmt: (v) => v.toFixed(2), win: 5, winLabel: "5日", good: "up",
+      source: "Yahoo Finance: JPY=X",
+      how: "监测全球最大廉价融资货币（日元）的套息平仓冲击。5日急跌 > 2% 代表 Carry Trade 集中平仓。",
+      impact: "日元急速升值会迫使跨市场套息资金抛售美股科技股与加密资产以偿还日元负债（如 2024 年 8 月冲击）。",
     }),
     mk({
       id: "walcl", name: "Fed 总资产", s: series.walcl, fmt: (v) => `$${(v / 1000).toFixed(2)}T`, win: 91, winLabel: "13周", good: "up",
       source: "FRED: WALCL", stale: isStale("fred:WALCL"),
       how: "跟踪 QT/QE 进度：13周变化 < -0.4% 视为缩表，> +0.4% 视为扩表。",
-      impact: "资产负债表扩张直接创造准备金；缩表减缓则边际利好。FOMC 对缩表节奏的措辞是重要预期差来源。",
+      impact: "资产负债表扩张直接创造准备金；缩表减缓则边际利好。",
     }),
     mk({
       id: "reserves", name: "银行准备金", s: series.reserves, fmt: (v) => `$${(v / 1000).toFixed(2)}T`, win: 28, winLabel: "4周", good: "up",
@@ -324,25 +393,7 @@ export async function compute(raw: Raw): Promise<Computed> {
       id: "rrp", name: "隔夜逆回购 ON RRP", s: series.rrp, fmt: (v) => (v < 10 ? `$${v.toFixed(2)}B` : `$${v.toFixed(0)}B`), win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(Math.abs(d) < 10 ? 2 : 0)}B`, good: "none",
       source: "FRED: RRPONTSYD",
       how: "RRP 是货基的“蓄水池”。余额降至接近 0 后，TGA 回补将直接冲击准备金而非 RRP。",
-      impact: "RRP 缓冲耗尽后，流动性对 TGA/缩表更敏感；RRP 回升则体系内资金闲置、风险偏好偏低。",
-    }),
-    mk({
-      id: "m2", name: "M2 同比", s: series.m2yoy, fmt: (v) => `${v.toFixed(2)}%`, win: 90, winLabel: "3月", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "up",
-      source: "FRED: M2SL（自算同比）",
-      how: "月度慢变量，看同比拐点与方向；与资产价格存在数月滞后。",
-      impact: "M2 同比由负转正/加速是中期流动性环境改善的确认信号。",
-    }),
-    mk({
-      id: "sofr", name: "SOFR", s: series.sofr, fmt: (v) => `${v.toFixed(2)}%`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "none",
-      source: "FRED: SOFR",
-      how: "担保隔夜融资利率，美元回购市场温度计。",
-      impact: "急升 = 抵押品/现金失衡，融资紧张。",
-    }),
-    mk({
-      id: "ffr", name: "联邦基金有效利率", s: series.dff, fmt: (v) => `${v.toFixed(2)}%`, win: 90, winLabel: "3月", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "none",
-      source: "FRED: DFF",
-      how: "政策利率锚。与 2Y 国债收益率比较得到市场隐含降息/加息预期。",
-      impact: "利率路径决定资金成本，是流动性价格的基准。",
+      impact: "RRP 缓冲耗尽后，流动性对 TGA/缩表更敏感；RRP 回升则体系内资金闲置。",
     }),
     mk({
       id: "sofrSpread", name: "SOFR − 联邦基金（bp）", s: series.sofrSpread, fmt: (v) => `${v.toFixed(0)}bp`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(0)}bp`, good: "down",
@@ -362,11 +413,23 @@ export async function compute(raw: Raw): Promise<Computed> {
       how: "0 为历史平均，负值=宽松，正值=收紧；看方向与是否上穿 0。",
       impact: "综合 105 项风险/信用/杠杆指标，是流动性“结果”的综合体检。",
     }),
+    mk({
+      id: "m2", name: "M2 同比", s: series.m2yoy, fmt: (v) => `${v.toFixed(2)}%`, win: 90, winLabel: "3月", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "up",
+      source: "FRED: M2SL（自算同比）",
+      how: "月度慢变量，看同比拐点与方向；与资产价格存在数月滞后。",
+      impact: "M2 同比由负转正/加速是中期流动性环境改善的确认信号。",
+    }),
+    mk({
+      id: "t10yie", name: "10Y 通胀预期（Breakeven）", s: series.t10yie, fmt: (v) => `${v.toFixed(2)}%`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "none",
+      source: "FRED: T10YIE",
+      how: "名义利率与实际利率之差，衡量市场定价的长期通胀预期。",
+      impact: "通胀预期飙升会束缚央行放水空间；温和稳定则利于宽松预期延续。",
+    }),
     {
       id: "qt", name: "QT / QE 进度", value: qtStatus, delta: qtDetail, tone: walcl13 !== null && walcl13 < -0.4 ? "neg" : walcl13 !== null && walcl13 > 0.4 ? "pos" : "neu",
       source: "FRED: WALCL/TREAST/WSHOMCB（自算）",
       how: "比较总资产13周/52周变化、国债与 MBS 持仓，判断缩表速度及结构。",
-      impact: "缩表放缓/结束是边际流动性利好；重启购债（含准备金管理购买）则是明确扩张信号。",
+      impact: "缩表放缓/结束是边际流动性利好；重启购债则是明确扩张信号。",
     },
   ];
 
@@ -400,10 +463,10 @@ export async function compute(raw: Raw): Promise<Computed> {
     mk({ id: "vixTerm", name: "VIX / VIX3M 期限结构", s: series.vixRatio, fmt: (v) => v.toFixed(3), win: 7, winLabel: "1周", mode: "abs", absFmt: (d) => d.toFixed(3), good: "down", source: "FRED VIXCLS / Yahoo ^VIX3M（自算）",
       how: "> 1 即现货倒挂（backwardation），是短期压力的快速信号。", impact: "倒挂往往伴随去杠杆，持续倒挂意味着流动性仍在收缩。" }),
     mk({ id: "pcr", name: "股票期权 Put/Call", s: series.pcrEq, fmt: (v) => v.toFixed(2), win: 14, winLabel: "2周", mode: "abs", absFmt: (d) => d.toFixed(2), good: "none", source: "Cboe 每日市场统计",
-      how: "反向指标：> 1.0 极度避险（潜在反弹），< 0.55 过度乐观（回撤风险）。Cboe 公开接口每日累计。", impact: "极端读数标示情绪与对冲需求，对短期流动性方向有反向参考意义。" }),
+      how: "反向指标：> 1.0 极度避险（潜在反弹），< 0.55 过度乐观（回撤风险）。", impact: "极端读数标示情绪与对冲需求，对短期流动性方向有反向参考意义。" }),
     mk({ id: "spyVol", name: "SPY 成交额 20日/60日", v: spyVolChg, fmt: (v) => pctStr(v), tone: spyVolChg === null ? "neu" : spyVolChg > 0 ? "pos" : "neg", source: "Yahoo（自算，ETF 资金活跃度代理）",
-      how: "ETF 成交额放大=资金参与上升；真实申赎净流需 ETF 发行方数据（见数据缺口）。", impact: "放量上涨确认流动性流入，放量下跌提示资金撤离。" }),
-    mk({ id: "margin", name: "券商客户保证金借款 同比", s: margin, fmt: (v) => `${v.toFixed(1)}%`, win: 365, winLabel: "1年", mode: "abs", absFmt: (d) => `${d.toFixed(1)}pp`, good: "up", source: "FRED/Fed Z.1 季度（FINRA 月度的代理）",
+      how: "ETF 成交额放大=资金参与上升；真实申赎净流需 ETF 发行方数据。", impact: "放量上涨确认流动性流入，放量下跌提示资金撤离。" }),
+    mk({ id: "margin", name: "券商客户保证金借款 同比", s: margin, fmt: (v) => `${v.toFixed(1)}%`, win: 365, winLabel: "1年", mode: "abs", absFmt: (d) => `${d.toFixed(1)}pp`, good: "up", source: "FRED/Fed Z.1 季度",
       how: "杠杆资金（融资余额）的季度代理，同比高位后回落是去杠杆信号。", impact: "融资余额快速萎缩会放大股票下行，扩张则助推上行。" }),
   ];
 
@@ -417,11 +480,11 @@ export async function compute(raw: Raw): Promise<Computed> {
 
   const bond: Metric[] = [
     mk({ id: "dgs10", name: "10Y 国债收益率", s: series.dgs10, fmt: (v) => `${v.toFixed(2)}%`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "down", source: "FRED: DGS10",
-      how: "名义利率上行抬升全球资产折现率。", impact: "快速上行（尤其期限溢价推动）挤压估值与杠杆资金，抑制流动性。" }),
+      how: "名义利率上行抬升全球资产折现率。", impact: "快速上行挤压估值与杠杆资金，抑制流动性。" }),
     mk({ id: "dgs2", name: "2Y 国债收益率", s: series.dgs2, fmt: (v) => `${v.toFixed(2)}%`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "down", source: "FRED: DGS2",
       how: "对政策预期最敏感；与联邦基金利率之差即“预期差”。", impact: "2Y 显著低于 FFR=市场押注降息（流动性宽松预期）。" }),
     mk({ id: "t10y2y", name: "10Y − 2Y 利差", s: series.t10y2y, fmt: (v) => `${v.toFixed(2)}pp`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "up", source: "FRED: T10Y2Y",
-      how: "倒挂=衰退/紧缩信号；倒挂后陡峭化（bull steepening）往往对应降息交易。", impact: "曲线陡峭化+信用稳定=流动性改善；熊陡（长端上行）则压制风险资产。" }),
+      how: "倒挂=衰退/紧缩信号；倒挂后陡峭化（bull steepening）往往对应降息交易。", impact: "曲线陡峭化+信用稳定=流动性改善；熊陡则压制风险资产。" }),
     mk({ id: "t10y3m", name: "10Y − 3M 利差", s: series.t10y3m, fmt: (v) => `${v.toFixed(2)}pp`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "up", source: "FRED: T10Y3M",
       how: "纽约联储衰退概率模型使用的利差。", impact: "持续为负=银行净息差受压，信贷收缩风险上升。" }),
     mk({ id: "hy", name: "高收益债 OAS", s: series.hy, fmt: (v) => `${v.toFixed(2)}%`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "down", source: "FRED: BAMLH0A0HYM2（ICE BofA）",
@@ -431,11 +494,11 @@ export async function compute(raw: Raw): Promise<Computed> {
     mk({ id: "dfii10", name: "10Y 实际收益率", s: series.dfii10, fmt: (v) => `${v.toFixed(2)}%`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(2)}pp`, good: "down", source: "FRED: DFII10",
       how: "黄金、长久期资产的核心定价锚。", impact: "实际利率下行利好黄金与加密；上行则增加持有非生息资产的机会成本。" }),
     mk({ id: "btcAuction", name: "国债拍卖 认购倍数（近8场均值）", v: btcRecent, fmt: (v) => v.toFixed(2), tone: btcRecent !== null && btcPrior !== null ? (btcRecent >= btcPrior ? "pos" : "neg") : "neu",
-      text: btcRecent !== null ? `${btcRecent.toFixed(2)}x${btcPrior !== null ? `（前16场 ${btcPrior.toFixed(2)}x）` : ""}` : "–", source: "US Treasury FiscalData: auctions_query（Note/Bond）",
+      text: btcRecent !== null ? `${btcRecent.toFixed(2)}x${btcPrior !== null ? `（前16场 ${btcPrior.toFixed(2)}x）` : ""}` : "–", source: "US Treasury FiscalData",
       how: "认购倍数下降、尾部扩大代表需求疲弱；对比前期均值。", impact: "拍卖需求疲弱→长端收益率上行→风险资产估值压力。" }),
     mk({ id: "indirect", name: "间接竞标占比（近8场）", v: indAvg, fmt: (v) => `${v.toFixed(1)}%`, tone: "neu", source: "US Treasury FiscalData",
-      how: "间接竞标≈外国央行/海外资金需求代理。", impact: "占比下滑暗示海外买盘走弱，一级交易商被迫吸收，占用其资产负债表。" }),
-    mk({ id: "pd", name: "一级交易商国债净头寸", s: series.pd, fmt: (v) => `$${v.toFixed(0)}B`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(0)}B`, good: "none", v: pdLast, source: "NY Fed Primary Dealer Statistics: PDPOSGST-TOT",
+      how: "间接竞标≈外国央行/海外资金需求代理。", impact: "占比下滑暗示海外买盘走弱，一级交易商被迫吸收。" }),
+    mk({ id: "pd", name: "一级交易商国债净头寸", s: series.pd, fmt: (v) => `$${v.toFixed(0)}B`, win: 28, winLabel: "4周", mode: "abs", absFmt: (d) => `${d.toFixed(0)}B`, good: "none", v: pdLast, source: "NY Fed Primary Dealer Statistics",
       how: "交易商库存快速堆积=承接能力吃紧（做市容量被占用）。", impact: "库存高位+SOFR 上行=债市流动性脆弱，易触发基差平仓。" }),
     mk({ id: "tlt", name: "TLT 长债 ETF", s: compact(tlt, t2020, 1300, 2), fmt: (v) => `$${v.toFixed(2)}`, win: 28, winLabel: "4周", good: "up", source: "Yahoo: TLT",
       how: "长久期国债价格代理。", impact: "TLT 上涨=长端利率下行，流动性/估值环境改善。" }),
@@ -450,8 +513,8 @@ export async function compute(raw: Raw): Promise<Computed> {
       how: "金银比下行=风险偏好抬升；急升=避险。", impact: "极值（>90 / <60）常对应阶段拐点。" }),
     mk({ id: "cuAu", name: "铜/金 比（×1000）", s: series.cuAu, fmt: (v) => v.toFixed(3), win: 28, winLabel: "4周", good: "up", source: "Yahoo: HG=F / GC=F（自算）",
       how: "增长与避险的相对价格，常与美债收益率同向。", impact: "上升=增长/流动性乐观。" }),
-    mk({ id: "gldVol", name: "GLD 成交额 20日/60日（资金活跃度代理）", v: gldVolChg, fmt: (v) => pctStr(v), tone: gldVolChg === null ? "neu" : gldVolChg > 0 ? "pos" : "neg", source: "Yahoo（自算）",
-      how: "真实 ETF 持仓吨数需 SPDR/iShares 官方文件（见数据缺口），此处以成交额代理资金参与度。", impact: "放量上涨确认资金流入，放量下跌是资金撤离。" }),
+    mk({ id: "gldVol", name: "GLD 成交额 20日/60日", v: gldVolChg, fmt: (v) => pctStr(v), tone: gldVolChg === null ? "neu" : gldVolChg > 0 ? "pos" : "neg", source: "Yahoo（自算）",
+      how: "以成交额代理资金参与度。", impact: "放量上涨确认资金流入，放量下跌是资金撤离。" }),
     mk({ id: "slvVol", name: "SLV 成交额 20日/60日", v: slvVolChg, fmt: (v) => pctStr(v), tone: slvVolChg === null ? "neu" : slvVolChg > 0 ? "pos" : "neg", source: "Yahoo（自算）",
       how: "白银 ETF 活跃度。", impact: "与 GLD 同步放量=贵金属板块资金全面流入。" }),
     mk({ id: "tltVol", name: "TLT 成交额 20日/60日", v: tltVolChg, fmt: (v) => pctStr(v), tone: "neu", source: "Yahoo（自算）",
@@ -462,7 +525,6 @@ export async function compute(raw: Raw): Promise<Computed> {
   const hl = raw.hl ?? [];
   const hlOi = hl.reduce((s, a) => s + a.oiUsd, 0);
   const hlFundW = hlOi ? (hl.reduce((s, a) => s + a.funding * a.oiUsd, 0) / hlOi) * 24 * 365 * 100 : null;
-  const okxBtcAnn = raw.okxFunding["BTC"] !== undefined ? raw.okxFunding["BTC"] * 3 * 365 * 100 : null;
   const stableCh30 = pctChange(series.stable, 30);
   const stableCh7 = pctChange(series.stable, 7);
   const cexRef = crypto.cex;
@@ -476,20 +538,24 @@ export async function compute(raw: Raw): Promise<Computed> {
       how: "净铸造=新增法币进入加密；净赎回=资金离场。看30天趋势与7天加速度。", impact: "稳定币供应是加密场内“弹药”，供应扩张通常领先币价上涨。" }),
     mk({ id: "stable7", name: "稳定币 7日净铸造", v: stableCh7, fmt: (v) => pctStr(v, 2), tone: stableCh7 === null ? "neu" : stableCh7 > 0 ? "pos" : "neg", text: stableCh7 === null ? "–" : `${pctStr(stableCh7, 2)}（30日 ${pctStr(stableCh30, 2)}）`, source: "DefiLlama（自算）",
       how: "7日变化 > 0.3% 视为快速注入；< -0.3% 视为资金撤出。", impact: "短期净铸造骤增常出现在行情启动前后。" }),
-    mk({ id: "fundOkx", name: "BTC 永续资金费率（年化，OKX）", v: okxBtcAnn, fmt: (v) => `${v.toFixed(1)}%`, tone: okxBtcAnn === null ? "neu" : okxBtcAnn > 30 ? "neg" : okxBtcAnn < 0 ? "pos" : "neu", source: "OKX 公开 API（Binance/Bybit 可用时参与交叉验证）",
+    mk({ id: "protocolFees", name: "全链协议 24h 真实费用", v: raw.fees?.total24h ?? null, fmt: (v) => fmtUsd(v), tone: raw.fees?.change_7d != null ? (raw.fees.change_7d >= 0 ? "pos" : "neg") : "neu", text: raw.fees?.total24h ? `${fmtUsd(raw.fees.total24h)}（7d ${pctStr(raw.fees.change_7d)}）` : "–", source: "DefiLlama Fees",
+      how: "衡量链上真实经济活动与现金流（Token Terminal 核心指标），不受币价虚胖干扰。", impact: "费用与 TVL 同步扩张代表真实活跃需求，而非单纯激励刷量。" }),
+    mk({ id: "perpsVol", name: "链上永续 24h 成交量", v: raw.perps?.total24h ?? null, fmt: (v) => fmtUsd(v), tone: raw.perps?.change_7d != null ? (raw.perps.change_7d >= 0 ? "pos" : "neg") : "neu", text: raw.perps?.total24h ? `${fmtUsd(raw.perps.total24h)}（7d ${pctStr(raw.perps.change_7d)}）` : "–", source: "DefiLlama Perps",
+      how: "去中心化永续合约成交量，反映链上杠杆风险偏好与投机热度。", impact: "永续放量叠加低资金费率往往是健康趋势启动。" }),
+    mk({ id: "fundOkx", name: "BTC 永续资金费率（年化，OKX）", v: okxBtcAnn, fmt: (v) => `${v.toFixed(1)}%`, tone: okxBtcAnn === null ? "neu" : okxBtcAnn > 30 ? "neg" : okxBtcAnn < 0 ? "pos" : "neu", source: "OKX 公开 API",
       how: "年化 > 30% 多头拥挤；< 0 空头拥挤。极端读数反向参考。", impact: "高费率意味着杠杆多头过度，易发生多杀多；负费率往往是逼空/底部区域。" }),
-    mk({ id: "fundHl", name: "全市场 OI 加权资金费率（年化，Hyperliquid）", v: hlFundW, fmt: (v) => `${v.toFixed(1)}%`, tone: hlFundW === null ? "neu" : hlFundW > 25 ? "neg" : hlFundW < 0 ? "pos" : "neu", source: "Hyperliquid metaAndAssetCtxs",
+    mk({ id: "fundHl", name: "全市场 OI 加权资金费率（Hyperliquid）", v: hlFundW, fmt: (v) => `${v.toFixed(1)}%`, tone: hlFundW === null ? "neu" : hlFundW > 25 ? "neg" : hlFundW < 0 ? "pos" : "neu", source: "Hyperliquid",
       how: "覆盖数百个永续合约的 OI 加权平均，比单一币种更能反映全市场杠杆情绪。", impact: "全市场费率与 OI 同步飙升=杠杆泡沫；OI 下降+费率回落=去杠杆完成。" }),
     mk({ id: "oi", name: "BTC 永续未平仓（OKX）", s: series.oiBtc, fmt: (v) => `$${v.toFixed(2)}B`, win: 14, winLabel: "2周", good: "none", source: "OKX rubik 统计",
       how: "OI 与价格背离：价格涨 OI 涨=新资金入场；价格涨 OI 降=空头回补。", impact: "OI 快速膨胀会放大波动，常成为清算级联的燃料。" }),
     mk({ id: "hlOi", name: "永续合约总 OI（Hyperliquid）", v: hlOi || null, fmt: (v) => fmtUsd(v), tone: "neu", source: "Hyperliquid",
       how: "链上永续总敞口。", impact: "敞口增长=杠杆需求上升。" }),
-    mk({ id: "depth", name: "BTC 订单簿深度 ±0.5%（OKX）", v: depthTot, fmt: (v) => fmtUsd(v), s: series.depthOkx.length > 1 ? series.depthOkx : undefined, tone: "neu", source: "OKX / Kraken 公开订单簿（每次刷新累积历史）",
-      how: "买卖盘合计深度。深度变薄+波动上升是流动性撤退前兆。", impact: "深度下降使同等资金冲击造成更大价格滑点，易引发连环清算。" }),
-    mk({ id: "cex", name: "CEX 储备 7日变化（净流入/流出代理）", v: cexRef?.flow7d ?? null, fmt: (v) => `${v >= 0 ? "+" : ""}${fmtUsd(v)}`, tone: cexRef ? (cexRef.flow7d >= 0 ? "neg" : "pos") : "neu", text: cexRef ? `${cexRef.flow7d >= 0 ? "+" : ""}${fmtUsd(cexRef.flow7d)}（总储备 ${fmtUsd(cexRef.total)}）` : "–", source: "DefiLlama CEX 储备（含价格效应）",
-      how: "交易所储备上升=潜在抛压/入场资金；下降=提币自托管（偏中长期看多）。注意含价格波动。", impact: "稳定币流入交易所 = 买盘弹药；BTC/ETH 流入交易所 = 抛压。此处为总储备代理，需结合价格解读。" }),
+    mk({ id: "depth", name: "BTC 订单簿深度 ±0.5%（OKX）", v: depthTot, fmt: (v) => fmtUsd(v), s: series.depthOkx.length > 1 ? series.depthOkx : undefined, tone: "neu", source: "OKX / Kraken 公开订单簿",
+      how: "买卖盘合计深度。深度变薄+波动上升是流动性撤退前兆。", impact: "深度下降使同等资金冲击造成更大价格滑点。" }),
+    mk({ id: "cex", name: "CEX 储备 7日变化", v: cexRef?.flow7d ?? null, fmt: (v) => `${v >= 0 ? "+" : ""}${fmtUsd(v)}`, tone: cexRef ? (cexRef.flow7d >= 0 ? "neg" : "pos") : "neu", text: cexRef ? `${cexRef.flow7d >= 0 ? "+" : ""}${fmtUsd(cexRef.flow7d)}（总储备 ${fmtUsd(cexRef.total)}）` : "–", source: "DefiLlama CEX 储备",
+      how: "交易所储备上升=潜在抛压/入场资金；下降=提币自托管。", impact: "需结合价格与稳定币同步解读。" }),
     mk({ id: "tvl", name: "DeFi 总 TVL", s: series.tvlTotal, fmt: (v) => `$${v.toFixed(1)}B`, win: 7, winLabel: "7天", good: "up", source: "DefiLlama",
-      how: "链上资金存量；受价格影响，需结合净流入。", impact: "TVL 上行=链上流动性扩张，对 DeFi 代币有支撑。" }),
+      how: "链上资金存量；受价格影响，需结合净流入与协议费用。", impact: "TVL 上行=链上流动性扩张，对 DeFi 代币有支撑。" }),
     mk({ id: "cgMcap", name: "加密总市值", v: g?.total_market_cap.usd ?? null, fmt: (v) => fmtUsd(v), tone: g ? (g.market_cap_change_percentage_24h_usd >= 0 ? "pos" : "neg") : "neu", text: g ? `${fmtUsd(g.total_market_cap.usd)}（24h ${pctStr(g.market_cap_change_percentage_24h_usd)}，BTC 占比 ${g.market_cap_percentage.btc.toFixed(1)}%）` : "–", source: "CoinGecko",
       how: "BTC 占比下降 + 总市值上升=资金外溢到山寨（流动性扩散）。", impact: "占比上升通常是避险回流 BTC。" }),
   ];
@@ -587,6 +653,28 @@ export async function compute(raw: Raw): Promise<Computed> {
   const add = (level: AlertInput["level"], layer: AlertInput["layer"], id: string, title: string, detail: string, daily = false) =>
     alertInputs.push({ dedupeKey: `${id}:${daily ? dayk : wk}`, level, layer, title, detail });
 
+  // High-sensitivity Fast Pulse alerts (daily)
+  if (fastPulse.divergenceState === "early_warning") {
+    add("critical", "macro", "pulse-div-warn", `高频快脉冲领先转弱（${fastPulse.index.toFixed(0)} vs 宏观 ${forecast.index.toFixed(0)}）`, fastPulse.divergenceText, true);
+  } else if (fastPulse.divergenceState === "early_rebound") {
+    add("opportunity", "macro", "pulse-div-rebound", `高频快脉冲率先回暖（${fastPulse.index.toFixed(0)} vs 宏观 ${forecast.index.toFixed(0)}）`, fastPulse.divergenceText, true);
+  }
+  const moveLast = lastVal(move);
+  const move5d = pctChange(move, 5);
+  if (moveLast !== null && (moveLast >= 115 || (move5d !== null && move5d >= 15))) {
+    add(moveLast >= 130 ? "critical" : "warning", "macro", "move-spike", `MOVE 债市波动率飙升至 ${moveLast.toFixed(1)}${move5d !== null ? `（5日 ${pctStr(move5d)}）` : ""}`, "美债波动扩大将提高回购抵押品折扣率(haircut)，迅速压缩全球信用乘数", true);
+  }
+  const jpy5d = pctChange(usdjpy, 5);
+  if (jpy5d !== null && jpy5d <= -2.0) {
+    add(jpy5d <= -3.5 ? "critical" : "warning", "macro", "jpy-carry", `USD/JPY 5日急跌 ${jpy5d.toFixed(2)}%（日元套息平仓冲击）`, "日元快速升值触发全球 Carry Trade 去杠杆，警惕科技股与加密联动回撤", true);
+  }
+  const g3Ch4 = pctChange(series.g3Usd, 28);
+  if (g3Ch4 !== null && g3Ch4 <= -2.0) {
+    add("warning", "macro", "g3-drain", `G3 全球央行美元流动性 4周收缩 ${g3Ch4.toFixed(1)}%`, "Fed/ECB/BOJ 美元计价合力收缩，全球风险资产承压");
+  } else if (g3Ch4 !== null && g3Ch4 >= 2.0) {
+    add("opportunity", "macro", "g3-inject", `G3 全球央行美元流动性 4周扩张 +${g3Ch4.toFixed(1)}%`, "全球主要央行美元计价水位同步抬升，利好全球风险资产");
+  }
+
   const nl4 = pctChange(series.netliq, 28);
   if (nl4 !== null) {
     if (nl4 <= -4) add("critical", "macro", "netliq-drain", `净流动性4周骤降 ${nl4.toFixed(1)}%`, "TGA 回补/缩表/RRP 变化合力抽走流动性，风险资产承压概率上升");
@@ -596,7 +684,7 @@ export async function compute(raw: Raw): Promise<Computed> {
   const tga2 = pctChange(series.tga, 14);
   if (tga2 !== null && tga2 >= 15) add("warning", "macro", "tga-up", `TGA 2周飙升 ${tga2.toFixed(0)}%`, "财政部账户回补，直接抽走银行准备金");
   const ss = lastVal(sofrSpread);
-  if (ss !== null && ss >= 10) add(ss >= 25 ? "critical" : "warning", "macro", "sofr-stress", `SOFR 高于政策利率 ${ss.toFixed(0)}bp`, "回购市场出现压力，准备金可能接近充足下限");
+  if (ss !== null && ss >= 10) add(ss >= 25 ? "critical" : "warning", "macro", "sofr-stress", `SOFR 高于政策利率 ${ss.toFixed(0)}bp`, "回购市场出现压力，准备金可能接近充足下限", true);
   const res4 = pctChange(series.reserves, 28);
   if (res4 !== null && res4 <= -3) add("warning", "macro", "reserves-down", `准备金4周下降 ${res4.toFixed(1)}%`, "银行体系可用流动性快速下降");
   const hlast = lastVal(F.BAMLH0A0HYM2);
@@ -604,8 +692,8 @@ export async function compute(raw: Raw): Promise<Computed> {
   if (hlast !== null && ((h4 && h4.abs >= 0.5) || hlast >= 5)) add("warning", "market", "hy-widen", `高收益利差 ${hlast.toFixed(2)}%（4周 ${h4 ? (h4.abs >= 0 ? "+" : "") + h4.abs.toFixed(2) : "–"}pp）`, "信用流动性收紧，通常领先股票回撤");
   const nf = lastVal(F.NFCI);
   if (nf !== null && nf > 0) add("warning", "macro", "nfci-tight", `金融状况指数转正 ${nf.toFixed(2)}`, "金融状况较历史平均偏紧");
-  if (spxLastVix !== null && spxLastVix >= 25) add(spxLastVix >= 35 ? "critical" : "warning", "market", "vix-high", `VIX ${spxLastVix.toFixed(1)}`, "波动率处于压力区，波动率目标型资金被动减仓");
-  if (vixRatioLast !== null && vixRatioLast > 1) add("critical", "market", "vix-backwardation", `VIX 期限结构倒挂 (${vixRatioLast.toFixed(2)})`, "短期恐慌定价高于中期，去杠杆信号");
+  if (spxLastVix !== null && spxLastVix >= 25) add(spxLastVix >= 35 ? "critical" : "warning", "market", "vix-high", `VIX ${spxLastVix.toFixed(1)}`, "波动率处于压力区，波动率目标型资金被动减仓", true);
+  if (vixRatioLast !== null && vixRatioLast > 1) add("critical", "market", "vix-backwardation", `VIX 期限结构倒挂 (${vixRatioLast.toFixed(2)})`, "短期恐慌定价高于中期，去杠杆信号", true);
   const d4 = pctChange(series.dxy, 28);
   if (d4 !== null && d4 >= 2) add("warning", "macro", "usd-up", `美元指数4周上涨 ${d4.toFixed(1)}%`, "全球美元流动性收紧");
   const tm = lastVal(F.T10Y3M);
@@ -615,8 +703,8 @@ export async function compute(raw: Raw): Promise<Computed> {
   if (btcRecent !== null && btcPrior !== null && btcRecent < btcPrior - 0.2) add("warning", "market", "auction-weak", `国债拍卖认购倍数走弱 (${btcRecent.toFixed(2)}x vs ${btcPrior.toFixed(2)}x)`, "需求疲弱，长端利率上行风险");
   if (stableCh30 !== null && stableCh30 <= -1) add("warning", "market", "stable-out", `稳定币30日净赎回 ${stableCh30.toFixed(2)}%`, "加密场内弹药减少");
   if (stableCh30 !== null && stableCh30 >= 2) add("opportunity", "market", "stable-in", `稳定币30日净铸造 +${stableCh30.toFixed(2)}%`, "新增法币流入加密，领先币价");
-  if (okxBtcAnn !== null && okxBtcAnn >= 30) add("warning", "market", "funding-hot", `BTC 资金费率年化 ${okxBtcAnn.toFixed(0)}%`, "多头拥挤，注意清算级联");
-  if (okxBtcAnn !== null && okxBtcAnn < -5) add("opportunity", "market", "funding-neg", `BTC 资金费率年化 ${okxBtcAnn.toFixed(0)}%（空头拥挤）`, "负费率常对应逼空/底部区域");
+  if (okxBtcAnn !== null && okxBtcAnn >= 30) add("warning", "market", "funding-hot", `BTC 资金费率年化 ${okxBtcAnn.toFixed(0)}%`, "多头拥挤，注意清算级联", true);
+  if (okxBtcAnn !== null && okxBtcAnn < -5) add("opportunity", "market", "funding-neg", `BTC 资金费率年化 ${okxBtcAnn.toFixed(0)}%（空头拥挤）`, "负费率常对应逼空/底部区域", true);
   for (const s of crypto.sectors) {
     if (s.signal === "accelerating") add("opportunity", "sector", `sector-${s.id}`, `${s.name} 赛道流动性加速流入（7日 ${pctStr(s.ch7d)}）`, s.note);
     else if (s.signal === "outflow" && (s.ch7d ?? 0) <= -8) add("warning", "sector", `sector-out-${s.id}`, `${s.name} 赛道资金流出（7日 ${pctStr(s.ch7d)}）`, s.note);
@@ -625,7 +713,7 @@ export async function compute(raw: Raw): Promise<Computed> {
     .filter((p) => p.flagged)
     .slice(0, 6)
     .forEach((p) =>
-      add("opportunity", "project", `proj-${p.slug}`, `${p.name} 流动性加速流入（机会 ${p.opp} / 风险 ${p.risk}）`, p.reasons.slice(0, 3).join("；") || "TVL 加速增长", true),
+      add("opportunity", "project", `proj-${p.slug}`, `${p.name}${p.realFlowConfirmed ? " [真流确认]" : ""} 加速流入（机会 ${p.opp} / 风险 ${p.risk}）`, p.reasons.slice(0, 3).join("；") || "TVL 加速增长", true),
     );
   const h2 = forecast.horizons[1];
   if (h2.con >= 0.5) add("warning", "macro", "model-con", `模型：未来2周流动性收缩概率 ${(h2.con * 100).toFixed(0)}%`, `置信区间 ${(h2.ci.con[0] * 100).toFixed(0)}–${(h2.ci.con[1] * 100).toFixed(0)}%`);
@@ -638,19 +726,20 @@ export async function compute(raw: Raw): Promise<Computed> {
   void z;
 
   const gaps = [
-    "COMEX 金银库存与实物溢价：CME/LBMA 数据为文件下载或付费，未接入（可在 sources.ts 增加 CME xls 解析 / Metals-API）",
-    "ETF 真实申赎净流入：需 SPDR/iShares 官方持仓文件或付费数据（当前以成交额变化代理）",
+    "PBOC 央行资产负债表与 M2 实时序列：无免费稳定公开 API（当前通过 G3 央行美元合成 + USD/CNY 汇率波动间接监测）",
+    "COMEX 金银库存与实物溢价：CME/LBMA 数据为文件下载或付费，未接入",
+    "ETF 真实申赎净流入（含 BTC/ETH Spot ETF）：需发行方每日文件或付费 API（当前以成交额变化与稳定币铸造代理）",
     "融资余额（FINRA 月度）：以 Fed Z.1 季度券商保证金借款代理",
-    "交易所 BTC/稳定币分币种净流入：需 CryptoQuant/Glassnode 付费 API（当前以 DefiLlama CEX 总储备代理）",
-    "活跃地址 / 代币解锁日程：DefiLlama Pro/Token Unlocks 为付费（当前用流通/总供应量 + FDV/MC 代理解锁压力）",
-    "PBOC / BOJ 政策利率实时序列：无免费稳定 API，仅显示官方日程与公告 RSS（BOJ/BoE）",
-    "Binance/Bybit 在部分地区被封锁：服务器位于可访问地区时自动加入资金费率交叉验证",
+    "交易所分币种净流入：需 CryptoQuant/Glassnode 付费 API（当前以 DefiLlama CEX 总储备代理）",
+    "代币解锁精确日程：Token Unlocks 为付费 API（当前用未解锁占比 + FDV/MC 代理）",
   ];
 
   return {
-    version: 2,
+    version: 3,
     generatedAt: new Date().toISOString(),
     forecast,
+    fastPulse,
+    regimeTrail: forecast.regimeTrail,
     marketForecasts,
     series,
     signals,
@@ -679,6 +768,12 @@ export async function compute(raw: Raw): Promise<Computed> {
       cex: crypto.cex,
       global: g
         ? { mcap: g.total_market_cap.usd, vol: g.total_volume.usd, btcDom: g.market_cap_percentage.btc, ch24h: g.market_cap_change_percentage_24h_usd }
+        : null,
+      perps: raw.perps
+        ? { total24h: raw.perps.total24h, total7d: raw.perps.total7d, change1d: raw.perps.change_1d, change7d: raw.perps.change_7d }
+        : null,
+      fees: raw.fees
+        ? { total24h: raw.fees.total24h, total7d: raw.fees.total7d, change7d: raw.fees.change_7d }
         : null,
     },
     auctions: aucts.slice(0, 12).map((a) => ({ date: a.date, type: a.type, term: a.term, btc: a.btc, indirectPct: a.indirectPct, highYield: a.highYield })),

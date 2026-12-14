@@ -13,6 +13,7 @@ export const FRED_IDS: Record<string, string> = {
   DFF: "联邦基金有效利率",
   T10Y2Y: "10Y-2Y 利差",
   T10Y3M: "10Y-3M 利差",
+  T10YIE: "10Y 盈亏平衡通胀预期",
   BAMLH0A0HYM2: "高收益债 OAS",
   BAMLC0A0CM: "投资级债 OAS",
   DGS10: "10Y 国债收益率",
@@ -39,6 +40,11 @@ export const YAHOO_SYMS: Record<string, string> = {
   QQQ: "QQQ",
   IWM: "IWM 小盘",
   "^VIX3M": "VIX 3个月",
+  "^MOVE": "MOVE 美债波动率(抵押品乘数)",
+  "JPY=X": "USD/JPY 日元套息阀门",
+  "EURUSD=X": "EUR/USD 欧元汇率",
+  "CNY=X": "USD/CNY 人民币汇率",
+  HYG: "HYG 高收益债 ETF",
   "GC=F": "COMEX 黄金期货",
   "SI=F": "COMEX 白银期货",
   "HG=F": "COMEX 铜期货",
@@ -78,6 +84,8 @@ export interface Raw {
   dex: Record<string, Awaited<ReturnType<typeof S.llamaDexOverview>>>;
   protocols?: S.LlamaProtocol[];
   yields?: Record<string, S.LlamaPoolAgg>;
+  fees?: Awaited<ReturnType<typeof S.llamaFeesOverview>>;
+  perps?: Awaited<ReturnType<typeof S.llamaPerpsOverview>>;
   cg: {
     global?: Awaited<ReturnType<typeof S.cgGlobal>>;
     categories?: S.CgCategory[];
@@ -174,16 +182,32 @@ export async function ingest(): Promise<Raw> {
 
   const tasks: (() => Promise<void>)[] = [];
 
+  // Put slower DefiLlama aggregate endpoints first in the queue so they run in parallel with FRED/Yahoo
+  tasks.push(async () => {
+    raw.protocols = (await load("llama:protocols", "协议 TVL / 变化", "DefiLlama", S.llamaProtocols)) ?? undefined;
+  });
+  tasks.push(async () => {
+    raw.yields = (await load("llama:yields", "流动性池收益率", "DefiLlama Yields", S.llamaYieldsByProject, undefined, true)) ?? undefined;
+  });
+  tasks.push(async () => {
+    raw.fees = (await load("llama:fees", "协议真实费用(Fees)", "DefiLlama Fees", S.llamaFeesOverview, undefined, true)) ?? undefined;
+  });
+  tasks.push(async () => {
+    raw.perps = (await load("llama:perps", "链上永续成交量", "DefiLlama Perps", S.llamaPerpsOverview, undefined, true)) ?? undefined;
+  });
+
   for (const [id, label] of Object.entries(FRED_IDS)) {
     tasks.push(async () => {
       const cosd = id === "SP500" ? "2024-01-01" : "2013-06-01";
-      const d = await load(`fred:${id}`, label, "FRED", () => S.fred(id, cosd), dateOf);
+      const optional = id === "T10YIE" || id === "SP500";
+      const d = await load(`fred:${id}`, label, "FRED", () => S.fred(id, cosd), dateOf, optional);
       if (d) raw.fred[id] = d;
     });
   }
   for (const [sym, label] of Object.entries(YAHOO_SYMS)) {
     tasks.push(async () => {
-      const d = await load(`yahoo:${sym}`, label, "Yahoo Finance", () => S.yahoo(sym, "5y"), (x) => dateOf(x.close));
+      const optional = sym === "^MOVE" || sym === "JPY=X" || sym === "EURUSD=X" || sym === "CNY=X" || sym === "HYG";
+      const d = await load(`yahoo:${sym}`, label, "Yahoo Finance", () => S.yahoo(sym, "5y"), (x) => dateOf(x.close), optional);
       if (d) raw.yahoo[sym] = d;
     });
   }
@@ -209,12 +233,6 @@ export async function ingest(): Promise<Raw> {
       if (d) raw.dex[c] = d;
     });
   }
-  tasks.push(async () => {
-    raw.protocols = (await load("llama:protocols", "协议 TVL / 变化", "DefiLlama", S.llamaProtocols)) ?? undefined;
-  });
-  tasks.push(async () => {
-    raw.yields = (await load("llama:yields", "流动性池收益率", "DefiLlama Yields", S.llamaYieldsByProject, undefined, true)) ?? undefined;
-  });
   // OKX / Hyperliquid / spot / depth
   for (const [asset, inst] of [
     ["BTC", "BTC-USDT-SWAP"],
@@ -222,7 +240,7 @@ export async function ingest(): Promise<Raw> {
     ["SOL", "SOL-USDT-SWAP"],
   ] as const) {
     tasks.push(async () => {
-      const f = await load(`okx:funding:${asset}`, `${asset} 资金费率`, "OKX", () => S.okxFunding(inst));
+      const f = await load(`okx:funding:${asset}`, `${asset} 资金费率`, "OKX", () => S.okxFunding(inst), undefined, true);
       if (f !== null) raw.okxFunding[asset] = f;
     });
   }
@@ -263,13 +281,13 @@ export async function ingest(): Promise<Raw> {
     if (v !== null) raw.altFunding.bybit = v;
   });
   tasks.push(async () => {
-    raw.hl = (await load("hl:assets", "永续合约全市场 OI/费率", "Hyperliquid", S.hyperliquidAssets)) ?? undefined;
+    raw.hl = (await load("hl:assets", "永续合约全市场 OI/费率", "Hyperliquid", S.hyperliquidAssets, undefined, true)) ?? undefined;
   });
   tasks.push(async () => {
-    raw.auctions = (await load("treasury:auctions", "国债拍卖需求", "US Treasury FiscalData", S.treasuryAuctions)) ?? undefined;
+    raw.auctions = (await load("treasury:auctions", "国债拍卖需求", "US Treasury FiscalData", S.treasuryAuctions, undefined, true)) ?? undefined;
   });
   tasks.push(async () => {
-    raw.pd = (await load("nyfed:pd", "一级交易商国债净头寸", "NY Fed", S.nyfedPrimaryDealerTreasuries, dateOf)) ?? undefined;
+    raw.pd = (await load("nyfed:pd", "一级交易商国债净头寸", "NY Fed", S.nyfedPrimaryDealerTreasuries, dateOf, true)) ?? undefined;
   });
   const feeds: [string, string][] = [
     ["Fed", "https://www.federalreserve.gov/feeds/press_monetary.xml"],
@@ -317,28 +335,29 @@ export async function ingest(): Promise<Raw> {
     });
   });
 
-  await pool(tasks, 8);
+  await pool(tasks, 12);
 
-  // CoinGecko (rate-limited: sequential)
+  // CoinGecko (rate-limited: sequential with compact spacing for Vercel budget)
+  const cgGap = process.env.COINGECKO_API_KEY ? 250 : 750;
   await load("cg:global", "加密总市值", "CoinGecko", async () => {
-    await sleep(200);
+    await sleep(150);
     return S.cgGlobal();
-  }).then((d) => (raw.cg.global = d ?? undefined));
-  await sleep(1200);
-  await load("cg:categories", "赛道市值 / 成交量", "CoinGecko", S.cgCategories).then((d) => (raw.cg.categories = d ?? undefined));
-  await sleep(1200);
+  }, undefined, true).then((d) => (raw.cg.global = d ?? undefined));
+  await sleep(cgGap);
+  await load("cg:categories", "赛道市值 / 成交量", "CoinGecko", S.cgCategories, undefined, true).then((d) => (raw.cg.categories = d ?? undefined));
+  await sleep(cgGap);
   await load("cg:ai", "AI 赛道代币", "CoinGecko", () => S.cgMarketsByCategory("artificial-intelligence", 12), undefined, true).then(
     (d) => (raw.cg.ai = d ?? undefined),
   );
-  await sleep(1200);
+  await sleep(cgGap);
   await load("cg:meme", "Meme 赛道代币", "CoinGecko", () => S.cgMarketsByCategory("meme-token", 12), undefined, true).then(
     (d) => (raw.cg.meme = d ?? undefined),
   );
 
-  // token enrichment for candidate projects (up to 250 IDs in one CoinGecko request)
+  // token enrichment for candidate projects (TVL >= $10M for earlier detection)
   if (raw.protocols) {
     const cands = raw.protocols
-      .filter((p) => p.category !== "CEX" && (p.tvl ?? 0) >= 20e6 && p.change_7d != null)
+      .filter((p) => p.category !== "CEX" && (p.tvl ?? 0) >= 10e6 && p.change_7d != null)
       .sort((a, b) => (b.change_7d ?? 0) - (a.change_7d ?? 0));
     const top = cands.slice(0, 140);
     const bigs = [...cands].sort((a, b) => (b.tvl ?? 0) - (a.tvl ?? 0)).slice(0, 140);
@@ -352,11 +371,11 @@ export async function ingest(): Promise<Raw> {
       ),
     ].slice(0, 100);
     if (ids.length) {
-      await sleep(1200);
+      await sleep(cgGap);
       raw.cg.byIds = (await load("cg:ids", "项目代币行情(ID)", "CoinGecko", () => S.cgMarketsByIds(ids), undefined, true)) ?? undefined;
     }
     if (syms.length) {
-      await sleep(1200);
+      await sleep(cgGap);
       raw.cg.bySym = (await load("cg:symbols", "项目代币行情(符号)", "CoinGecko", () => S.cgMarketsBySymbols(syms), undefined, true)) ?? undefined;
     }
   }

@@ -1,5 +1,5 @@
 import type { Pt } from "./sources";
-import { DAY, asOf, clamp, mean, quantile, std, wilson } from "./analytics";
+import { DAY, asOf, change, clamp, lastPt, lastVal, mean, quantile, std, wilson } from "./analytics";
 
 export interface ModelInput {
   walcl: Pt[]; // $M weekly (Wed)
@@ -13,6 +13,8 @@ export interface ModelInput {
   sofr: Pt[];
   dff: Pt[];
   m2yoy: Pt[];
+  move?: Pt[]; // ICE BofA MOVE Bond Volatility (collateral multiplier)
+  g3?: Pt[]; // G3 Central Bank USD Liquidity ($T)
 }
 
 export interface FactorOut {
@@ -33,6 +35,13 @@ export interface HorizonOut {
   change: { p10: number; median: number; p90: number };
   n: number;
 }
+export interface RegimePoint {
+  ts: number;
+  date: string;
+  level: number; // 0-100 liquidity state index
+  momentum: number; // 4-week change of index (points)
+  quadrant: "expansion" | "rebound" | "turbulence" | "contraction";
+}
 export interface ForecastOut {
   asOf: number;
   composite: number; // z-units
@@ -44,6 +53,27 @@ export interface ForecastOut {
   scoreHistory: Pt[]; // 0-100 index
   netliq: Pt[]; // $B weekly
   thresholds: Record<number, number>;
+  regimeTrail?: RegimePoint[];
+}
+
+export interface PulseSignal {
+  key: string;
+  name: string;
+  value: string;
+  delta: string;
+  score: number; // -2 to +2 (positive = supportive, negative = stress)
+  status: "pos" | "neg" | "neu";
+  note: string;
+}
+
+export interface FastPulseOut {
+  asOf: number;
+  index: number; // 0-100 high-frequency liquidity pulse
+  label: string;
+  divergence: number; // fastPulse.index - slowRegime.index
+  divergenceState: "early_warning" | "early_rebound" | "aligned";
+  divergenceText: string;
+  signals: PulseSignal[];
 }
 
 type Spec = {
@@ -81,10 +111,10 @@ export function runModel(inp: ModelInput): ForecastOut {
   const specs: Spec[] = [
     {
       key: "netliq4w",
-      name: "净流动性 4周变化",
-      weight: 0.25,
+      name: "美元净流动性 4周变化",
+      weight: 0.22,
       unit: "%",
-      note: "WALCL − TGA − ON RRP 的4周变动，直接衡量注入/抽走",
+      note: "WALCL − TGA − ON RRP 的4周变动，直接衡量美联储体系注入/抽走",
       f: (t) => {
         const a = netliq(t);
         const b = netliq(t - 28 * DAY);
@@ -92,9 +122,17 @@ export function runModel(inp: ModelInput): ForecastOut {
       },
     },
     {
+      key: "g3_4w",
+      name: "G3 全球央行美元流动性 4周",
+      weight: 0.08,
+      unit: "%",
+      note: "Fed + ECB(USD) + BOJ(USD) 合成全球央行水位（借鉴 CrossBorder GLI）",
+      f: (t) => (inp.g3 && inp.g3.length > 10 ? pct(inp.g3, t, 28) : null),
+    },
+    {
       key: "reserves4w",
       name: "银行准备金 4周变化",
-      weight: 0.1,
+      weight: 0.09,
       unit: "%",
       note: "准备金是银行体系真实可用流动性",
       f: (t) => pct(inp.reserves, t, 28),
@@ -102,15 +140,23 @@ export function runModel(inp: ModelInput): ForecastOut {
     {
       key: "tga2w",
       name: "TGA 2周变化（反向）",
-      weight: 0.15,
+      weight: 0.13,
       unit: "%",
       note: "财政部账户回补抽水、释放放水，领先净流动性",
       f: (t) => neg(pct(inp.tga, t, 14)),
     },
     {
+      key: "move4w",
+      name: "美债波动率 MOVE 4周（反向）",
+      weight: 0.08,
+      unit: "%",
+      note: "抵押品乘数核心阀门：MOVE 上行扩大质押折扣率(haircut)，压缩全球信用乘数",
+      f: (t) => (inp.move && inp.move.length > 20 ? neg(pct(inp.move, t, 28)) : null),
+    },
+    {
       key: "hy4w",
       name: "高收益利差 4周变化（反向）",
-      weight: 0.15,
+      weight: 0.12,
       unit: "pp",
       note: "信用利差走阔=风险偏好与融资条件恶化",
       f: (t) => neg(diff(inp.hy, t, 28)),
@@ -118,7 +164,7 @@ export function runModel(inp: ModelInput): ForecastOut {
     {
       key: "nfci4w",
       name: "金融状况指数 4周变化（反向）",
-      weight: 0.1,
+      weight: 0.08,
       unit: "",
       note: "芝加哥联储 NFCI 上升=金融状况收紧",
       f: (t) => neg(diff(inp.nfci, t, 28)),
@@ -126,15 +172,15 @@ export function runModel(inp: ModelInput): ForecastOut {
     {
       key: "dxy4w",
       name: "美元指数 4周变化（反向）",
-      weight: 0.1,
+      weight: 0.08,
       unit: "%",
-      note: "美元走强=全球美元流动性收紧",
+      note: "美元走强=全球离岸美元流动性收紧",
       f: (t) => neg(pct(inp.dxy, t, 28)),
     },
     {
       key: "vix4w",
       name: "VIX 4周变化（反向）",
-      weight: 0.05,
+      weight: 0.04,
       unit: "pt",
       note: "波动率上升抑制风险承担与杠杆",
       f: (t) => neg(diff(inp.vix, t, 28)),
@@ -142,7 +188,7 @@ export function runModel(inp: ModelInput): ForecastOut {
     {
       key: "sofrSpread",
       name: "SOFR−联邦基金（反向）",
-      weight: 0.05,
+      weight: 0.04,
       unit: "pp",
       note: "回购利率高于政策利率=资金市场紧张",
       f: (t) => {
@@ -154,21 +200,25 @@ export function runModel(inp: ModelInput): ForecastOut {
     {
       key: "m2yoy",
       name: "M2 同比",
-      weight: 0.05,
+      weight: 0.04,
       unit: "%",
       note: "广义货币趋势（慢变量，月度）",
       f: (t) => A(inp.m2yoy, t),
     },
   ];
 
-  // raw factor matrix over the weekly grid (factors with short history, e.g. ICE BofA 3y / SOFR 2018+,
-  // are allowed to be missing; the composite is then weight-renormalised over available factors)
   const totalW = specs.reduce((s, x) => s + x.weight, 0);
   const rows = grid.map((t) => ({ t, v: specs.map((s) => s.f(t)), nl: netliq(t) }));
   const availW = (v: (number | null)[]) => specs.reduce((s, sp, i) => (v[i] !== null ? s + sp.weight : s), 0);
-  const valid = rows.filter((r) => r.nl !== null && r.v[0] !== null && availW(r.v) / totalW >= 0.6);
-  const mu = specs.map((_, i) => mean(valid.filter((r) => r.v[i] !== null).map((r) => r.v[i] as number)));
-  const sd = specs.map((_, i) => std(valid.filter((r) => r.v[i] !== null).map((r) => r.v[i] as number)));
+  const valid = rows.filter((r) => r.nl !== null && r.v[0] !== null && availW(r.v) / totalW >= 0.55);
+  const mu = specs.map((_, i) => {
+    const vs = valid.filter((r) => r.v[i] !== null).map((r) => r.v[i] as number);
+    return vs.length ? mean(vs) : 0;
+  });
+  const sd = specs.map((_, i) => {
+    const vs = valid.filter((r) => r.v[i] !== null).map((r) => r.v[i] as number);
+    return vs.length > 1 ? std(vs) : 1;
+  });
   const zRow = (r: { v: (number | null)[] }) =>
     specs.map((_, i) => (r.v[i] === null ? null : clamp(((r.v[i] as number) - mu[i]) / sd[i], -3, 3)));
   const compOf = (r: { v: (number | null)[] }) => {
@@ -181,16 +231,15 @@ export function runModel(inp: ModelInput): ForecastOut {
         sz += sp.weight * (z[i] as number);
       }
     });
-    return sz / sw;
+    return sw > 0 ? sz / sw : 0;
   };
 
   const comp = valid.map(compOf);
   const compSd = std(comp);
   const compMu = mean(comp);
-  const compN = comp.map((c) => (c - compMu) / compSd); // standardised composite
+  const compN = comp.map((c) => (c - compMu) / compSd);
   const nlZ = valid.map((r) => zRow(r)[0] as number);
 
-  // Targets: forward k-week % change of net liquidity
   const idxByT = new Map(valid.map((r, i) => [r.t, i]));
   const targets: Record<number, (number | null)[]> = {};
   const thresholds: Record<number, number> = {};
@@ -205,13 +254,10 @@ export function runModel(inp: ModelInput): ForecastOut {
   }
 
   const cur = valid.length - 1;
-  const last = rows[rows.length - 1];
-  // use the freshest row even if some factor missing -> fall back to last valid
   const curRow = valid[cur];
   const curZ = zRow(curRow);
   const curComp = compN[cur];
 
-  // features: standardised composite + net-liquidity momentum z
   const feat = (i: number) => [compN[i], nlZ[i]];
   const dist = (a: number[], b: number[]) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const kernelProbs = (
@@ -242,10 +288,12 @@ export function runModel(inp: ModelInput): ForecastOut {
       else wn += wt;
     }
     const ys = nn.map((c) => c.y).sort((a, b) => a - b);
-    const neff = (w * w) / nn.reduce((s, c) => {
-      const wt = 1 - (c.d / (h * 1.0001)) ** 3 > 0 ? (1 - (c.d / (h * 1.0001)) ** 3) ** 3 : 0.01;
-      return s + wt * wt;
-    }, 0);
+    const neff =
+      (w * w) /
+      nn.reduce((s, c) => {
+        const wt = 1 - (c.d / (h * 1.0001)) ** 3 > 0 ? (1 - (c.d / (h * 1.0001)) ** 3) ** 3 : 0.01;
+        return s + wt * wt;
+      }, 0);
     return { exp: we / w, neu: wn / w, con: wc / w, ys, neff, n: nn.length };
   };
 
@@ -254,7 +302,6 @@ export function runModel(inp: ModelInput): ForecastOut {
   const center = feat(cur);
   const horizons: HorizonOut[] = [1, 2, 3, 4].map((k) => {
     const r = kernelProbs(center, k, (j) => j > cur - k, K)!;
-    // light shrinkage to base rate (stability)
     const ysAll = targets[k].filter((v): v is number => v !== null);
     const base = {
       exp: ysAll.filter((y) => y > thresholds[k]).length / ysAll.length,
@@ -281,7 +328,6 @@ export function runModel(inp: ModelInput): ForecastOut {
     };
   });
 
-  // Walk-forward-ish backtest at 4 weeks (exclude +/- 8 weeks of the evaluation point)
   let backtest: ForecastOut["backtest"] = null;
   {
     const k = 4;
@@ -314,6 +360,34 @@ export function runModel(inp: ModelInput): ForecastOut {
   const label =
     index >= 66 ? "扩张" : index >= 55 ? "温和扩张" : index > 45 ? "中性" : index > 34 ? "温和收缩" : "收缩";
 
+  const scoreHistory: Pt[] = valid.map(
+    (r, i) => [r.t, Math.round(clamp(50 + 22 * compN[i], 0, 100) * 10) / 10] as Pt,
+  );
+
+  // Build 16-week Regime Quadrant Trail (CrossBorder Capital GLI Clock style)
+  const regimeTrail: RegimePoint[] = [];
+  const startIdx = Math.max(4, scoreHistory.length - 16);
+  for (let i = startIdx; i < scoreHistory.length; i++) {
+    const [ts, lvl] = scoreHistory[i];
+    const prevLvl = scoreHistory[i - 4][1];
+    const mom = Math.round((lvl - prevLvl) * 10) / 10;
+    const quadrant: RegimePoint["quadrant"] =
+      lvl >= 50 && mom >= 0
+        ? "expansion"
+        : lvl < 50 && mom >= 0
+          ? "rebound"
+          : lvl >= 50 && mom < 0
+            ? "turbulence"
+            : "contraction";
+    regimeTrail.push({
+      ts,
+      date: new Date(ts).toISOString().slice(0, 10),
+      level: lvl,
+      momentum: mom,
+      quadrant,
+    });
+  }
+
   const factors: FactorOut[] = specs.map((sp, i) => ({
     key: sp.key,
     name: sp.name,
@@ -324,9 +398,6 @@ export function runModel(inp: ModelInput): ForecastOut {
     note: sp.note,
   }));
 
-  // unused var guard
-  void last;
-
   return {
     asOf: curRow.t,
     composite: curComp,
@@ -335,11 +406,197 @@ export function runModel(inp: ModelInput): ForecastOut {
     horizons,
     factors,
     backtest,
-    scoreHistory: valid.map((r, i) => [r.t, Math.round(clamp(50 + 22 * compN[i], 0, 100) * 10) / 10] as Pt),
+    scoreHistory,
     netliq: rows
       .filter((r) => r.nl !== null)
       .map((r) => [r.t, Math.round((r.nl as number) * 10) / 10] as Pt),
     thresholds,
+    regimeTrail,
+  };
+}
+
+/* --------------------- High-Frequency Fast Liquidity Pulse --------------------- */
+export interface FastPulseInput {
+  macroIndex: number;
+  move: Pt[];
+  vixRatio: Pt[];
+  hy: Pt[];
+  sofrSpread: Pt[];
+  usdjpy: Pt[];
+  dxy: Pt[];
+  stableTotal: Pt[];
+  btcFundingAnn: number | null;
+}
+
+export function runFastPulse(inp: FastPulseInput): FastPulseOut {
+  const signals: PulseSignal[] = [];
+  const timestamps: number[] = [];
+  const pushTs = (s: Pt[]) => {
+    const lp = lastPt(s);
+    if (lp) timestamps.push(lp[0]);
+  };
+
+  // 1. MOVE Bond Volatility (Collateral Multiplier)
+  pushTs(inp.move);
+  const moveLast = lastVal(inp.move);
+  const move5d = change(inp.move, 5);
+  if (moveLast !== null) {
+    let sc = 0;
+    if (moveLast >= 120) sc -= 1.5;
+    else if (moveLast >= 105) sc -= 0.7;
+    else if (moveLast <= 85) sc += 0.9;
+    if (move5d?.pct !== null && move5d?.pct !== undefined) {
+      if (move5d.pct >= 12) sc -= 1.0;
+      else if (move5d.pct >= 6) sc -= 0.4;
+      else if (move5d.pct <= -8) sc += 0.8;
+    }
+    sc = clamp(sc, -2, 2);
+    signals.push({
+      key: "move",
+      name: "美债波动 MOVE",
+      value: moveLast.toFixed(1),
+      delta: move5d?.pct != null ? `${move5d.pct >= 0 ? "+" : ""}${move5d.pct.toFixed(1)}% /5d` : "–",
+      score: sc,
+      status: sc >= 0.4 ? "pos" : sc <= -0.4 ? "neg" : "neu",
+      note: "抵押品乘数核心：MOVE 飙升提高回购质押折扣率，立刻压缩杠杆空间",
+    });
+  }
+
+  // 2. VIX / VIX3M Term Structure
+  pushTs(inp.vixRatio);
+  const vr = lastVal(inp.vixRatio);
+  if (vr !== null) {
+    const sc = clamp(vr > 1.05 ? -2 : vr > 0.98 ? -1.2 : vr > 0.92 ? -0.3 : vr < 0.84 ? 1.2 : 0.5, -2, 2);
+    signals.push({
+      key: "vixTerm",
+      name: "VIX 期限结构",
+      value: vr.toFixed(3),
+      delta: vr >= 1 ? "倒挂(恐慌)" : vr >= 0.93 ? "趋平" : "正常升水",
+      score: sc,
+      status: sc >= 0.4 ? "pos" : sc <= -0.4 ? "neg" : "neu",
+      note: "高于 1.0 为现货倒挂，是短期去杠杆最快警报",
+    });
+  }
+
+  // 3. HY Credit OAS 5d Slope
+  pushTs(inp.hy);
+  const hyLast = lastVal(inp.hy);
+  const hy5d = change(inp.hy, 5);
+  if (hyLast !== null && hy5d) {
+    let sc = 0;
+    if (hy5d.abs >= 0.35) sc = -1.8;
+    else if (hy5d.abs >= 0.15) sc = -0.9;
+    else if (hy5d.abs <= -0.15) sc = 1.1;
+    else if (hy5d.abs < 0) sc = 0.4;
+    if (hyLast >= 5) sc -= 0.5;
+    sc = clamp(sc, -2, 2);
+    signals.push({
+      key: "hy5d",
+      name: "高收益利差 5d斜率",
+      value: `${hyLast.toFixed(2)}%`,
+      delta: `${hy5d.abs >= 0 ? "+" : ""}${(hy5d.abs * 100).toFixed(0)}bp /5d`,
+      score: sc,
+      status: sc >= 0.4 ? "pos" : sc <= -0.4 ? "neg" : "neu",
+      note: "信用利差短期急扩往往领先股市与加密回撤数日",
+    });
+  }
+
+  // 4. SOFR - FFR Repo Stress
+  pushTs(inp.sofrSpread);
+  const ss = lastVal(inp.sofrSpread);
+  if (ss !== null) {
+    const sc = clamp(ss >= 20 ? -2 : ss >= 10 ? -1.2 : ss >= 5 ? -0.4 : ss <= 0 ? 0.8 : 0.2, -2, 2);
+    signals.push({
+      key: "sofr",
+      name: "回购利差 SOFR−FFR",
+      value: `${ss.toFixed(0)}bp`,
+      delta: ss >= 10 ? "紧张" : ss <= 2 ? "充裕" : "平稳",
+      score: sc,
+      status: sc >= 0.4 ? "pos" : sc <= -0.4 ? "neg" : "neu",
+      note: "银行间美元回购资金温度计，>10bp 说明准备金边际吃紧",
+    });
+  }
+
+  // 5. USD/JPY 5d Carry-Trade Shock
+  pushTs(inp.usdjpy);
+  const jpyLast = lastVal(inp.usdjpy);
+  const jpy5d = change(inp.usdjpy, 5);
+  if (jpyLast !== null && jpy5d?.pct != null) {
+    let sc = 0;
+    if (jpy5d.pct <= -3.0) sc = -2.0;
+    else if (jpy5d.pct <= -1.8) sc = -1.1;
+    else if (jpy5d.pct >= 1.2) sc = 0.6;
+    else sc = 0.1;
+    signals.push({
+      key: "usdjpy",
+      name: "日元套息 USD/JPY",
+      value: jpyLast.toFixed(2),
+      delta: `${jpy5d.pct >= 0 ? "+" : ""}${jpy5d.pct.toFixed(2)}% /5d`,
+      score: sc,
+      status: sc >= 0.4 ? "pos" : sc <= -0.4 ? "neg" : "neu",
+      note: "5日急跌 > 2% 代表日元套息交易(Carry Trade)集中平仓，触发全球去杠杆",
+    });
+  }
+
+  // 6. DXY 5d Squeeze
+  pushTs(inp.dxy);
+  const dxyLast = lastVal(inp.dxy);
+  const dxy5d = change(inp.dxy, 5);
+  if (dxyLast !== null && dxy5d?.pct != null) {
+    const sc = clamp(-dxy5d.pct * 0.9, -2, 2);
+    signals.push({
+      key: "dxy5d",
+      name: "美元 5日脉冲",
+      value: dxyLast.toFixed(2),
+      delta: `${dxy5d.pct >= 0 ? "+" : ""}${dxy5d.pct.toFixed(2)}% /5d`,
+      score: sc,
+      status: sc >= 0.4 ? "pos" : sc <= -0.4 ? "neg" : "neu",
+      note: "美元短期急升抽干全球离岸美元流动性",
+    });
+  }
+
+  // 7. Crypto Native Pulse (Stablecoin 7d + Funding)
+  pushTs(inp.stableTotal);
+  const st7 = change(inp.stableTotal, 7);
+  if (st7?.pct != null) {
+    let sc = clamp(st7.pct * 1.4, -1.6, 1.6);
+    if (inp.btcFundingAnn !== null && inp.btcFundingAnn > 35) sc -= 0.5;
+    sc = clamp(sc, -2, 2);
+    signals.push({
+      key: "cryptoPulse",
+      name: "稳定币 7日脉冲",
+      value: `${st7.pct >= 0 ? "+" : ""}${st7.pct.toFixed(2)}%`,
+      delta: inp.btcFundingAnn !== null ? `费率 ${inp.btcFundingAnn.toFixed(0)}%` : "链上弹药",
+      score: sc,
+      status: sc >= 0.4 ? "pos" : sc <= -0.4 ? "neg" : "neu",
+      note: "稳定币 7日净铸造代表加密场内高频新增弹药；叠加资金费率防拥挤",
+    });
+  }
+
+  const avgScore = signals.length ? mean(signals.map((s) => s.score)) : 0;
+  const index = clamp(50 + avgScore * 24, 0, 100);
+  const label =
+    index >= 66 ? "高频强扩张" : index >= 55 ? "高频偏松" : index > 45 ? "高频中性" : index > 34 ? "高频承压" : "高频警报";
+
+  const divergence = Math.round((index - inp.macroIndex) * 10) / 10;
+  let divergenceState: FastPulseOut["divergenceState"] = "aligned";
+  let divergenceText = "高频快脉冲与周度宏观水位基本一致，趋势延续性强";
+  if (divergence <= -14) {
+    divergenceState = "early_warning";
+    divergenceText = `快信号领先慢变量转弱（剪刀差 ${divergence.toFixed(0)} 分）：高频市场已出现压力，警惕宏观水位随后下拐`;
+  } else if (divergence >= 14) {
+    divergenceState = "early_rebound";
+    divergenceText = `快信号领先慢变量回暖（剪刀差 +${divergence.toFixed(0)} 分）：高频压力率先缓解，关注底部抢跑窗口`;
+  }
+
+  return {
+    asOf: timestamps.length ? Math.max(...timestamps) : Date.now(),
+    index: Math.round(index * 10) / 10,
+    label,
+    divergence,
+    divergenceState,
+    divergenceText,
+    signals,
   };
 }
 
